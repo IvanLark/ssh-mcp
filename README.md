@@ -55,7 +55,7 @@ The server is implemented in TypeScript on top of the official [@modelcontextpro
 ## Architecture
 
 ```
-MCP Client ─┬─> add-host / edit-host / remove-host / list-hosts
+MCP Client ─┬─> manage-host (list | add | edit | remove)
             │
             ├─> start-session ─┬─> PersistentSession (process memory only)
             │                  ├─> exec              (non-interactive shell ops)
@@ -122,7 +122,7 @@ Add an entry to `~/Library/Application Support/Claude/claude_desktop_config.json
 }
 ```
 
-Restart Claude Desktop after saving the file. You can now use the MCP Inspector or the command palette (`Cmd/Ctrl+Shift+O`) to call tools like `add-host` and `start-session`.
+Restart Claude Desktop after saving the file. You can now use the MCP Inspector or the command palette (`Cmd/Ctrl+Shift+O`) to call tools like `manage-host` and `start-session`.
 
 ### Claude Code (VS Code extension)
 
@@ -245,12 +245,29 @@ Fields:
 
 > The MCP tools ensure this file remains well-formed; never edit it manually unless you know what you’re doing.
 
-### Adding Hosts
+### Managing Hosts
 
-Tool: **`add-host`**
+Tool: **`manage-host`** (single tool for list / add / edit / remove)
+
+#### List
+
+```json
+{ "action": "list" }
+```
+
+Returns one host per line:
+
+```
+id=host host=host.local:22 user=user auth=agent
+```
+
+`auth`: `password` | `key` | `agent` (passwords are never printed).
+
+#### Add
 
 ```json
 {
+  "action": "add",
   "host_id": "user@host.local",
   "host": "host.local",
   "port": 22,
@@ -260,58 +277,32 @@ Tool: **`add-host`**
 }
 ```
 
-- `host_id`: new identifier. Must be unique.
-- `host`: hostname or IP.
-- `port`: optional (defaults to 22); provide integer > 0.
-- `username`: SSH user.
-- `password` or `keyPath`: optional; configure one or rely on agent.
+- `host_id` / `host` / `username` required; `port` defaults to 22.
+- Prefer `keyPath` or agent over `password` (passwords are stored in plaintext JSON).
+- Does not open a session — call `start-session` next.
 
-Example (Claude Code command palette or inspector):
-
-```
-/mcp ssh-mcp add-host {"host_id":"host","host":"host.local","username":"user"}
-```
-
-### Listing Hosts
-
-Tool: **`list-hosts`**
-
-Returns text with one host per line:
-
-```
-id=host host=host.local:22 user=user auth=agent
-```
-
-`auth` values:
-- `password` — password field present
-- `key` — keyPath present
-- `agent` — neither password nor keyPath; agent fallback active
-
-### Editing Hosts
-
-Tool: **`edit-host`**
+#### Edit
 
 ```json
 {
+  "action": "edit",
   "host_id": "user@host.local",
-  "port": 2222,
-  "password": "new-pass"
+  "port": 2222
 }
 ```
 
-Only supply the properties you want to change. Omitted fields remain unchanged; providing `null` to a field is not supported—set an empty string or remove the host instead.
+Partial update: only pass fields to change. Active sessions keep old credentials until `close-session` + `start-session`.
 
-### Removing Hosts
-
-Tool: **`remove-host`**
+#### Remove
 
 ```json
 {
+  "action": "remove",
   "host_id": "user@host.local"
 }
 ```
 
-Deletes the entry from `hosts.json`. Active sessions using that host must be closed manually.
+Deletes the entry from `hosts.json`. Does **not** close active sessions — close them manually if needed.
 
 ---
 
@@ -641,9 +632,10 @@ ssh-mcp/
 
 Below is a typical workflow using Claude Code (commands start with `/mcp`), but the same JSON payloads apply to any MCP inspector.
 
-1. **Add host**
+1. **List / add host**
    ```
-   /mcp ssh-mcp add-host {"host_id":"host","host":"host.local","username":"user"}
+   /mcp ssh-mcp manage-host {"action":"list"}
+   /mcp ssh-mcp manage-host {"action":"add","host_id":"host","host":"host.local","username":"user","keyPath":"~/.ssh/id_ed25519"}
    ```
 
 2. **Start session**
@@ -661,7 +653,7 @@ Below is a typical workflow using Claude Code (commands start with `/mcp`), but 
 4. **Inspect**
    ```
    /mcp ssh-mcp list-sessions
-   /mcp ssh-mcp list-hosts
+   /mcp ssh-mcp manage-host {"action":"list"}
    ```
 
 5. **Close session**
@@ -693,8 +685,8 @@ Without Docker, integration cases skip automatically. Manual live checks can als
 
 | Symptom | Possible Cause | Suggested Action |
 |---------|----------------|------------------|
-| `Host 'xyz' already exists` | Duplicate `host_id` | Use `edit-host` or pick a new ID. |
-| `Host 'xyz' not found` | Missing entry | Run `list-hosts` to confirm; add host again if needed. |
+| `Host 'xyz' already exists` | Duplicate `host_id` | Use `manage-host action=edit` or pick a new ID. |
+| `Host 'xyz' not found` | Missing entry | Run `manage-host action=list`; add with `action=add` if needed. |
 | `Error (code X): …` | Remote command returned non-zero | Inspect the command output. The session remains open. |
 | Session disappears from `list-sessions` | Inactivity timeout reached | Start a new session or reduce idle periods. |
 | Permission denied (publickey) | Missing credentials | Ensure `keyPath` or agent has the right key. |

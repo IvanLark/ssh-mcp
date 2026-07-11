@@ -79,7 +79,7 @@ export async function getHostConfig(hostId: string): Promise<ConnectConfig> {
   if (!host) {
     throw new McpError(
       ErrorCode.InvalidParams,
-      `Host '${hostId}' not found. Call list-hosts or add-host first.`,
+      `Host '${hostId}' not found. Call manage-host action=list or action=add first.`,
     );
   }
 
@@ -100,7 +100,7 @@ export async function getHostConfig(hostId: string): Promise<ConnectConfig> {
     if (!expanded) {
       throw new McpError(
         ErrorCode.InvalidParams,
-        `Invalid key path for host '${hostId}'. Set keyPath to an existing private key (e.g. ~/.ssh/id_ed25519) via edit-host.`,
+        `Invalid key path for host '${hostId}'. Set keyPath to an existing private key (e.g. ~/.ssh/id_ed25519) via manage-host action=edit.`,
       );
     }
     const keyContent = await readFile(expanded, 'utf8');

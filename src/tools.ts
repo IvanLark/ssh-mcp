@@ -35,7 +35,7 @@ const descLocalPath = (role: string) =>
   `${role}. Absolute path or ~/.... Must stay under home, process cwd, /tmp (or macOS temp), or SSH_MCP_LOCAL_ALLOW_PREFIXES. Symlinks and system paths (/etc, /bin, …) are refused.`;
 
 const descHostId =
-  'Host id from list-hosts / add-host (recommended form: user@hostname). Must match hosts.json entry before start-session.';
+  'Host id from manage-host (recommended form: user@hostname). Must match hosts.json entry before start-session.';
 
 const text = (s: string) => ({ content: [{ type: 'text' as const, text: s }] });
 
@@ -46,6 +46,24 @@ function wrapToolError(tool: string, err: unknown, nextStep?: string): never {
     ErrorCode.InternalError,
     `${tool} failed: ${msg}` + (nextStep ? ` Next: ${nextStep}` : ''),
   );
+}
+
+function formatHostListLines(
+  hosts: Array<{
+    id: string;
+    host: string;
+    port: number;
+    username: string;
+    password?: string;
+    keyPath?: string;
+  }>,
+): string {
+  return hosts
+    .map(
+      (host) =>
+        `id=${host.id} host=${host.host}:${host.port} user=${host.username} auth=${host.password ? 'password' : host.keyPath ? 'key' : 'agent'}`,
+    )
+    .join('\n');
 }
 
 export function createMcpServer(): McpServer {
@@ -59,147 +77,131 @@ export function createMcpServer(): McpServer {
   });
 
   // -----------------------------------------------------------------------
-  // Host CRUD
+  // Host CRUD（合并为 manage-host，减少工具列表常驻占用；description 仍写全）
   // -----------------------------------------------------------------------
 
   server.tool(
-    'add-host',
+    'manage-host',
     [
-      'Save an SSH host profile to ~/.ssh-mcp/hosts.json (mode 600).',
-      'Typical workflow: add-host → start-session → exec / file tools → close-session.',
+      'Create/list/update/delete SSH host profiles stored in ~/.ssh-mcp/hosts.json (mode 600).',
+      'One tool for all host CRUD: set action=list|add|edit|remove.',
+      'Typical workflow: manage-host action=list (or add) → start-session → exec / file tools → close-session.',
       'Prefer keyPath or SSH agent over password (passwords are stored in plaintext JSON).',
-      'If neither password nor keyPath is set, the server uses SSH_AUTH_SOCK agent when available.',
-      'Does not open a session; call start-session after adding.',
+      'If neither password nor keyPath is set on add, the server uses SSH_AUTH_SOCK agent when available.',
+      'Does NOT open a session; call start-session after add. remove does NOT close active sessions — close-session first if needed.',
+      'action=list: no other fields required. action=add: requires host_id, host, username. action=edit|remove: requires host_id; edit is partial (only pass fields to change).',
+      'After edit, existing sessions keep old credentials until close-session + start-session.',
     ].join(' '),
     {
-      host_id: z.string().describe(
-        'Unique id for this host (recommended: user@hostname). Used by start-session and list-hosts.',
+      action: z
+        .enum(['list', 'add', 'edit', 'remove'])
+        .describe(
+          'Which hosts.json operation: list (show all), add (create), edit (partial update), remove (delete entry).',
+        ),
+      host_id: z.string().optional().describe(
+        'Host id (recommended: user@hostname). Required for add/edit/remove. Used by start-session. Ignored for list.',
       ),
-      host: z.string().describe('Hostname or IP address of the SSH server'),
-      port: z.number().int().positive().default(22).describe('SSH port (default 22)'),
-      username: z.string().describe('SSH login username'),
+      host: z.string().optional().describe(
+        'Hostname or IP. Required for add. Optional for edit. Ignored for list/remove.',
+      ),
+      port: z.number().int().positive().optional().describe(
+        'SSH port (default 22 on add). Optional for edit. Ignored for list/remove.',
+      ),
+      username: z.string().optional().describe(
+        'SSH login username. Required for add. Optional for edit. Ignored for list/remove.',
+      ),
       password: z.string().optional().describe(
-        'Optional password auth. Stored in hosts.json — prefer keyPath or agent when possible. Omit if using key/agent.',
+        'Optional password auth (stored in hosts.json). Prefer keyPath/agent. Used by add/edit only.',
       ),
       keyPath: z.string().optional().describe(
-        'Optional private key path (~/.ssh/id_ed25519 etc). Preferred over password. Encrypted keys need SSH_MCP_KEY_PASSPHRASE.',
+        'Optional private key path (~/.ssh/id_ed25519). Preferred over password. Encrypted keys need SSH_MCP_KEY_PASSPHRASE. Used by add/edit only.',
       ),
     },
-    async ({ host_id, host, port, username, password, keyPath }) => {
-      const hosts = await readHosts();
-      if (hosts.some((h) => h.id === host_id)) {
+    async ({ action, host_id, host, port, username, password, keyPath }) => {
+      if (action === 'list') {
+        const hosts = await readHosts();
+        if (hosts.length === 0) {
+          return text(
+            'No hosts configured. Next: manage-host action=add with host_id, host, username, and keyPath (preferred) or password.',
+          );
+        }
+        return text(
+          formatHostListLines(hosts) +
+            '\nNext: start-session with one of the host_id values above.',
+        );
+      }
+
+      if (!host_id?.trim()) {
         throw new McpError(
           ErrorCode.InvalidParams,
-          `Host '${host_id}' already exists. Use edit-host to change it, list-hosts to inspect, or pick a new host_id.`,
+          `host_id is required for action=${action}. Use manage-host action=list to see existing ids.`,
         );
       }
-      if (!password && !keyPath) {
-        // 允许 agent；提示模型
-      }
-      hosts.push({
-        id: host_id,
-        host,
-        port,
-        username,
-        password,
-        keyPath,
-      });
-      await writeHosts(hosts);
-      return text(
-        `Host '${host_id}' added (auth=${password ? 'password' : keyPath ? 'key' : 'agent'}). ` +
-          `Next: start-session with host_id=${host_id}`,
-      );
-    },
-  );
+      const id = host_id.trim();
 
-  server.tool(
-    'list-hosts',
-    [
-      'List saved SSH host profiles (id, host:port, user, auth mode).',
-      'Use before start-session if you are unsure which host_id exists.',
-      'auth=password|key|agent — passwords are never printed. Empty list means call add-host first.',
-    ].join(' '),
-    {},
-    async () => {
-      const hosts = await readHosts();
-      if (hosts.length === 0) {
+      if (action === 'add') {
+        if (!host?.trim() || !username?.trim()) {
+          throw new McpError(
+            ErrorCode.InvalidParams,
+            'action=add requires host_id, host, and username. Optional: port (default 22), keyPath (preferred), password.',
+          );
+        }
+        const hosts = await readHosts();
+        if (hosts.some((h) => h.id === id)) {
+          throw new McpError(
+            ErrorCode.InvalidParams,
+            `Host '${id}' already exists. Use manage-host action=edit to change it, action=list to inspect, or pick a new host_id.`,
+          );
+        }
+        hosts.push({
+          id,
+          host: host.trim(),
+          port: port && port > 0 ? port : 22,
+          username: username.trim(),
+          password,
+          keyPath,
+        });
+        await writeHosts(hosts);
         return text(
-          'No hosts configured. Next: add-host with host_id, host, username, and keyPath (preferred) or password.',
+          `Host '${id}' added (auth=${password ? 'password' : keyPath ? 'key' : 'agent'}). ` +
+            `Next: start-session with host_id=${id}`,
         );
       }
-      const lines = hosts.map(
-        (host) =>
-          `id=${host.id} host=${host.host}:${host.port} user=${host.username} auth=${host.password ? 'password' : host.keyPath ? 'key' : 'agent'}`,
-      );
-      return text(
-        lines.join('\n') +
-          '\nNext: start-session with one of the host_id values above.',
-      );
-    },
-  );
 
-  server.tool(
-    'remove-host',
-    [
-      'Delete a host profile from hosts.json.',
-      'Does NOT close active sessions using that host — call close-session / list-sessions first if needed.',
-      'Irreversible for the saved entry; re-add with add-host if you need it again.',
-    ].join(' '),
-    {
-      host_id: z.string().describe(descHostId + ' Host to remove from storage.'),
-    },
-    async ({ host_id }) => {
+      if (action === 'edit') {
+        const hosts = await readHosts();
+        const target = hosts.find((h) => h.id === id);
+        if (!target) {
+          throw new McpError(
+            ErrorCode.InvalidParams,
+            `Host '${id}' does not exist. Call manage-host action=list or action=add first.`,
+          );
+        }
+        if (host !== undefined) target.host = host;
+        if (port !== undefined) target.port = port;
+        if (username !== undefined) target.username = username;
+        if (password !== undefined) target.password = password;
+        if (keyPath !== undefined) target.keyPath = keyPath;
+        await writeHosts(hosts);
+        return text(
+          `Host '${id}' updated. ` +
+            'Existing sessions still use previous credentials — close-session then start-session to reconnect with new settings.',
+        );
+      }
+
+      // action === 'remove'
       const hosts = await readHosts();
-      const next = hosts.filter((host) => host.id !== host_id);
+      const next = hosts.filter((h) => h.id !== id);
       if (next.length === hosts.length) {
         throw new McpError(
           ErrorCode.InvalidParams,
-          `Host '${host_id}' does not exist. Call list-hosts to see valid ids.`,
+          `Host '${id}' does not exist. Call manage-host action=list to see valid ids.`,
         );
       }
       await writeHosts(next);
       return text(
-        `Host '${host_id}' removed from hosts.json. ` +
+        `Host '${id}' removed from hosts.json. ` +
           'Active sessions (if any) were not closed — use list-sessions / close-session.',
-      );
-    },
-  );
-
-  server.tool(
-    'edit-host',
-    [
-      'Update fields of an existing host profile (partial update).',
-      'Only pass fields you want to change. Active sessions keep old credentials until you close-session and start-session again.',
-      'Prefer updating keyPath rather than storing new passwords when possible.',
-    ].join(' '),
-    {
-      host_id: z.string().describe(descHostId + ' Host entry to update.'),
-      host: z.string().optional().describe('New hostname or IP (optional)'),
-      port: z.number().int().positive().optional().describe('New SSH port (optional)'),
-      username: z.string().optional().describe('New username (optional)'),
-      password: z.string().optional().describe(
-        'New password (optional; stored in hosts.json). Pass empty string only if you intentionally clear it via edit semantics of your client.',
-      ),
-      keyPath: z.string().optional().describe('New private key path (optional; preferred over password)'),
-    },
-    async ({ host_id, host, port, username, password, keyPath }) => {
-      const hosts = await readHosts();
-      const target = hosts.find((h) => h.id === host_id);
-      if (!target) {
-        throw new McpError(
-          ErrorCode.InvalidParams,
-          `Host '${host_id}' does not exist. Call list-hosts or add-host first.`,
-        );
-      }
-      if (host) target.host = host;
-      if (port) target.port = port;
-      if (username) target.username = username;
-      if (password !== undefined) target.password = password;
-      if (keyPath !== undefined) target.keyPath = keyPath;
-      await writeHosts(hosts);
-      return text(
-        `Host '${host_id}' updated. ` +
-          'Existing sessions still use previous credentials — close-session then start-session to reconnect with new settings.',
       );
     },
   );
@@ -214,7 +216,7 @@ export function createMcpServer(): McpServer {
       'Open a persistent SSH session for a saved host_id and return session_id (first line of the result).',
       'Sessions exist ONLY in this MCP process memory — gone after MCP restart, idle timeout, or close-session.',
       'After network drop, the same session_id auto-reconnects: cwd is restored when possible; exported env/vars are NOT.',
-      'Workflow: list-hosts → start-session → (exec | read-file | edit-file | …) → close-session when done.',
+      'Workflow: manage-host action=list → start-session → (exec | read-file | edit-file | …) → close-session when done.',
       'Pass the returned session_id to all subsequent tools.',
     ].join(' '),
     {
@@ -232,7 +234,7 @@ export function createMcpServer(): McpServer {
         if (err instanceof McpError) {
           throw new McpError(
             err.code,
-            `${err.message}. Next: list-hosts or add-host for a valid host_id.`,
+            `${err.message}. Next: manage-host action=list or action=add for a valid host_id.`,
           );
         }
         throw err;
@@ -299,7 +301,7 @@ export function createMcpServer(): McpServer {
     async () => {
       if (activeSessions.size === 0) {
         return text(
-          'No active sessions. Next: start-session with a host_id from list-hosts (add-host first if needed).',
+          'No active sessions. Next: start-session with a host_id from manage-host action=list (manage-host action=add first if needed).',
         );
       }
 
@@ -324,7 +326,7 @@ export function createMcpServer(): McpServer {
     [
       'Dispose a persistent SSH session and free the remote shell/SFTP connection.',
       'Call when the task on that host is finished. After close, the session_id is invalid — start-session for a new one.',
-      'Does not remove the host profile (use remove-host for that).',
+      'Does not remove the host profile (use manage-host action=remove for that).',
     ].join(' '),
     {
       sessionId: z.string().optional().describe(descSessionId(false)),
