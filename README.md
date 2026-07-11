@@ -12,30 +12,18 @@
 4. [Installation](#installation)
 5. [Running the Server](#running-the-server)
 6. [Client Integrations](#client-integrations)
-   - [Claude Desktop](#claude-desktop)
-   - [Claude Code](#claude-code)
-   - [Codex](#codex)
-   - [Cursor](#cursor)
 7. [Host Configuration](#host-configuration)
-   - [Host Storage](#host-storage)
-   - [Adding Hosts](#adding-hosts)
-   - [Listing Hosts](#listing-hosts)
-   - [Editing Hosts](#editing-hosts)
-   - [Removing Hosts](#removing-hosts)
 8. [Session Management](#session-management)
-   - [Starting a Session](#starting-a-session)
-   - [Listing Sessions](#listing-sessions)
-   - [Executing Commands](#executing-commands)
-   - [Closing Sessions](#closing-sessions)
 9. [Authentication Modes](#authentication-modes)
-10. [Timeouts & Inactivity Handling](#timeouts--inactivity-handling)
-11. [Directory Structure](#directory-structure)
-12. [Using the MCP Tools](#using-the-mcp-tools)
-13. [Testing](#testing)
-14. [Troubleshooting](#troubleshooting)
-15. [Security Considerations](#security-considerations)
-16. [Contributing](#contributing)
-17. [License](#license)
+10. [Host key verification](#host-key-verification)
+11. [Timeouts & Inactivity Handling](#timeouts--inactivity-handling)
+12. [Directory Structure](#directory-structure)
+13. [Using the MCP Tools](#using-the-mcp-tools)
+14. [Testing](#testing)
+15. [Troubleshooting](#troubleshooting)
+16. [Security Considerations](#security-considerations)
+17. [Contributing](#contributing)
+18. [License](#license)
 
 ---
 
@@ -50,10 +38,16 @@ The server is implemented in TypeScript on top of the official [@modelcontextpro
 ## Key Features
 
 - **MCP-compliant:** exposes functionality through standard MCP tool definitions.
-- **Persistent sessions:** keep shell sessions alive, preserving working directory, environment variables, and process state across multiple commands.
+- **Persistent sessions (in-process):** keep a shell alive across multiple `exec` calls in the **same MCP process** (cwd / shell state). Not durable across MCP restarts.
+- **Remote file tools (Claude/OpenCode-style):** `read-file`, `write-file`, `edit-file`, `list-dir` over SFTP so agents can edit remote code without shell heredocs/sed.
+- **Remote search tools:** `glob` and `grep` (prefer over `exec` + find/rg).
+- **Transfer tools:** `upload` / `download` (local ↔ remote; rsync when available, else SFTP; download pre-checks remote size).
 - **Stored host profiles:** manage SSH targets through durable JSON configuration (`~/.ssh-mcp/hosts.json`).
+- **Host key verification:** default `accept-new` (first trust + pin; mismatch rejected). See `SSH_MCP_HOST_KEY_POLICY`.
 - **Flexible authentication:** supports passwords, private keys, and SSH agent forwarding (fallback).
-- **Timeout & cleanup safeguards:** sessions auto-close after prolonged inactivity; commands are marked and monitored for completion.
+- **Timeout & cleanup safeguards:** sessions auto-close after prolonged inactivity; long-running commands defer idle dispose; each command has its own timeout.
+- **Interactive-command guard (Claude/OpenCode-inspired):** refuses TUI/REPL/`git -i`; shell init sets `GIT_EDITOR=true`, `PAGER=cat`, `DEBIAN_FRONTEND=noninteractive`; detects password/yes-no prompts; idle-stall fails faster than full command timeout. Default command timeout **2 minutes** (max 10 minutes).
+- **Keepalive & auto-reconnect:** SSH keepalives reduce silent drops; if the link dies but the session id remains, the next `exec` reconnects automatically (**cwd restored when possible; exported env is not**).
 - **Structured listings:** query active sessions and saved hosts directly from the MCP client.
 
 ---
@@ -61,48 +55,51 @@ The server is implemented in TypeScript on top of the official [@modelcontextpro
 ## Architecture
 
 ```
-MCP Client ─┬─> add-host / edit-host / remove-host
+MCP Client ─┬─> add-host / edit-host / remove-host / list-hosts
             │
-            ├─> list-hosts
-            │
-            ├─> start-session ─┬─> PersistentSession (ssh2 shell)
-            │                  ├─> exec (reuses shell, captures stdout/stderr)
+            ├─> start-session ─┬─> PersistentSession (process memory only)
+            │                  ├─> exec              (non-interactive shell ops)
+            │                  ├─> read-file / write-file / edit-file / list-dir  (SFTP)
+            │                  ├─> glob / grep         (remote search via rg/find)
+            │                  ├─> upload / download   (local ↔ remote, rsync/SFTP)
             │                  └─> close-session / auto-timeout
             │
             └─> list-sessions
 
 Persistent configuration → ~/.ssh-mcp/hosts.json
+Host key pins             → ~/.ssh-mcp/known_hosts.json
 ```
 
 Each active session maintains:
-- SSH connection via [`ssh2`](https://www.npmjs.com/package/ssh2)
-- Interactive shell (`conn.shell`) to support multi-command pipelines
-- Buffered output with unique UUID markers to detect command completion
+- SSH connection via [`ssh2`](https://www.npmjs.com/package/ssh2) with host key verification
+- Shell channel (`conn.shell`) for `exec` (designed for non-interactive commands)
+- Lazy SFTP channel for file tools (`read-file` / `write-file` / `edit-file` / `list-dir`)
+- Buffered command output with UUID completion markers + idle-stall watchdog
 - Inactivity timer (defaults to 2 hours)
 
 ---
 
 ## Installation
 
-Install the published package from npm so the `ssh-mcp-sessions` executable is available in your environment.
+Install the published package from npm so the `ssh-mcp` executable is available in your environment.
 
 ### Global install (preferred)
 
 ```bash
-npm install -g ssh-mcp-sessions
+npm install -g ssh-mcp
 ```
 
-Launch the server anywhere by running `ssh-mcp-sessions`.
+Launch the server anywhere by running `ssh-mcp`.
 
 ### Project-local install
 
 Inside your project:
 
 ```bash
-npm install ssh-mcp-sessions
+npm install ssh-mcp
 ```
 
-Run the server with `npx ssh-mcp-sessions` (or reference `./node_modules/.bin/ssh-mcp-sessions`).
+Run the server with `npx ssh-mcp` (or reference `./node_modules/.bin/ssh-mcp`).
 
 > Building from source is only required for contributing. See the [Contributing](#contributing) section if you plan to work on the codebase itself.
 
@@ -118,7 +115,7 @@ Add an entry to `~/Library/Application Support/Claude/claude_desktop_config.json
     "ssh-mcp": {
       "command": "npx",
       "args": [
-        "ssh-mcp-sessions"
+        "ssh-mcp"
       ]
     }
   }
@@ -137,7 +134,7 @@ Update the Claude Code workspace settings (`.vscode/settings.json` or global set
     "ssh-mcp": {
       "command": "npx",
       "args": [
-        "ssh-mcp-sessions"
+        "ssh-mcp"
       ]
     }
   }
@@ -153,7 +150,7 @@ Create or edit `~/.config/openai-codex/mcp.toml` (the path may differ per platfo
 ```toml
 [mcpServers."ssh-mcp"]
 command = "npx"
-args = ["ssh-mcp-sessions"]
+args = ["ssh-mcp"]
 ```
 
 Restart Codex or re-open the MCP inspector. The `ssh-mcp` tools will appear under the configured servers list.
@@ -168,7 +165,7 @@ Open Cursor settings → “Model Context Protocol” (or edit `~/Library/Applic
     "ssh-mcp": {
       "command": "npx",
       "args": [
-        "ssh-mcp-sessions"
+        "ssh-mcp"
       ]
     }
   }
@@ -177,14 +174,14 @@ Open Cursor settings → “Model Context Protocol” (or edit `~/Library/Applic
 
 After saving, reload Cursor. The MCP sidebar exposes the server; you can invoke tools via chat or the command palette (`Cmd/Ctrl+Shift+L`).
 
-> **Tip:** If you prefer an explicit path instead of relying on `npx`, replace the command/args with the absolute path to the executable (`node_modules/.bin/ssh-mcp-sessions` for local installs or `/usr/local/lib/node_modules/ssh-mcp-sessions/build/index.js` for global installs). 
+> **Tip:** If you prefer an explicit path instead of relying on `npx`, replace the command/args with the absolute path to the executable (`node_modules/.bin/ssh-mcp` for local installs or `/usr/local/lib/node_modules/ssh-mcp/build/index.js` for global installs). 
 
 ---
 
 ## Running the Server
 
 ```bash
-ssh-mcp-sessions
+ssh-mcp
 ```
 
 The server is purely stdio-based. Once running it prints:
@@ -201,14 +198,14 @@ You can register it with Claude Code or any other MCP client by pointing to the 
     "ssh-mcp": {
       "command": "npx",
       "args": [
-        "ssh-mcp-sessions"
+        "ssh-mcp"
       ]
     }
   }
 }
 ```
 
-If you prefer to rely on PATH resolution (e.g., after a global install), you can simplify the entry to `{ "command": "ssh-mcp-sessions" }`.
+If you prefer to rely on PATH resolution (e.g., after a global install), you can simplify the entry to `{ "command": "ssh-mcp" }`.
 
 > **Note:** The server no longer accepts CLI arguments for host/user/password. Everything is configured dynamically via MCP tools.
 
@@ -272,7 +269,7 @@ Tool: **`add-host`**
 Example (Claude Code command palette or inspector):
 
 ```
-/mcp mcp-remote-ssh add-host {"host_id":"host","host":"host.local","username":"user"}
+/mcp ssh-mcp add-host {"host_id":"host","host":"host.local","username":"user"}
 ```
 
 ### Listing Hosts
@@ -320,6 +317,16 @@ Deletes the entry from `hosts.json`. Active sessions using that host must be clo
 
 ## Session Management
 
+### What “persistent session” means
+
+| Scope | Behavior |
+|-------|----------|
+| Same MCP process | `session_id` stays valid; shell cwd and shell-local state can carry across `exec` calls |
+| MCP client / process restart | All sessions are gone — call `start-session` again |
+| After network drop + auto-reconnect | Same `session_id`; **cwd** is restored when possible; **exported env, functions, background jobs are not** |
+
+Sessions are **not** written to disk. Only host profiles in `~/.ssh-mcp/hosts.json` persist.
+
 ### Starting a Session
 
 Tool: **`start-session`**
@@ -332,9 +339,13 @@ Tool: **`start-session`**
 
 Optionally you can supply `sessionId`; otherwise, a UUID is returned.
 
-Example response:
+Example response (first line is the session id for compatibility):
 
-```fff4b34b-56dd-4711-9555-c04e8b64249b
+```
+fff4b34b-56dd-4711-9555-c04e8b64249b
+host_id=user@host.local
+state=connected
+cwd=/home/user
 ```
 
 ### Listing Sessions
@@ -354,18 +365,162 @@ Tool: **`exec`**
 ```json
 {
   "session_id": "fff4b34b-56dd-4711-9555-c04e8b64249b",
-  "command": "pwd"
+  "command": "pwd",
+  "timeout_ms": 600000
 }
 ```
 
 - Commands are sanitized (trimmed, length-limited).
 - Output is captured from the persistent shell and returned as plain text.
-- Non-zero exit codes raise `McpError` with stderr in the message.
+- `timeout_ms` (optional) overrides the default per-command timeout for this call only.
+- `sessionId` is accepted as an alias of `session_id`.
+- Non-zero exit codes still return successfully as text, prefixed with `[exit_code=N]` (session stays open). Transport/timeout failures raise `McpError`.
+- **Non-interactive only** (harder than Claude/OpenCode soft prompt rules): editors/pagers/monitors (`vim`, `nano`, `less`, `top`, `watch`), bare REPLs, `passwd`, nested `ssh`, and **git interactive** (`rebase -i`, `add -i`, `clean -i`, any `git … -i`) are **rejected immediately**. Prefer `read-file` / `edit-file` / batch flags (`-y`, `python -c`, …).
+- **Shell env on connect:** `GIT_EDITOR=true`, `EDITOR=true`, `PAGER=cat`, `DEBIAN_FRONTEND=noninteractive` (same idea as Claude setting `GIT_EDITOR=true` so git never opens vim).
+- **Default timeout 2 minutes** (Claude/OpenCode default); per-call `timeout_ms` up to **10 minutes** max. Timeout error text notes: only raise timeout if the job is long and **not** waiting for interactive input.
+- **Idle stall:** if a command produces **no new output** for `SSH_MCP_COMMAND_IDLE_STALL_MS` (default 90s), exec fails early (Ctrl-C + transport reset). Password / yes-no style prompts in the output are also aborted.
+- Long builds that print progress periodically are fine; silent long jobs may need a larger `timeout_ms` / stall setting or progress output.
 
-Example output:
+Example output (success):
 
 ```
 /home/user
+```
+
+Example output (remote command failed, session still usable):
+
+```
+[exit_code=1]
+ls: cannot access 'missing': No such file or directory
+```
+
+### Remote file tools (SFTP)
+
+These mirror Claude Code / OpenCode local tools. Prefer them over `exec` + `cat`/`sed`/heredoc when working with source or config files.
+
+#### `read-file`
+
+```json
+{
+  "session_id": "<id>",
+  "path": "/home/user/app/src/index.ts",
+  "offset": 1,
+  "limit": 2000
+}
+```
+
+- Default: first 2000 lines, each prefixed as `N: content`
+- Relative paths resolve against the session remote cwd (`~/...` supported when the server allows)
+- Binary / oversized files are rejected with a clear error
+
+#### `write-file`
+
+```json
+{
+  "session_id": "<id>",
+  "path": "/home/user/app/hello.txt",
+  "content": "hello\n",
+  "create_dirs": true
+}
+```
+
+- Overwrites existing files; creates parent dirs by default
+- Writes via temp file + rename when possible
+- Prefer `edit-file` for small changes to existing files
+
+#### `edit-file`
+
+```json
+{
+  "session_id": "<id>",
+  "path": "/home/user/app/src/index.ts",
+  "old_string": "const x = 1;",
+  "new_string": "const x = 2;",
+  "replace_all": false
+}
+```
+
+- Exact string replace (Claude Edit semantics)
+- Fails if `old_string` is missing or not unique (unless `replace_all=true`)
+- Read the file first so `old_string` matches exactly (including indentation)
+
+#### `list-dir`
+
+```json
+{
+  "session_id": "<id>",
+  "path": "/home/user/app"
+}
+```
+
+- Directories end with `/`; files may show size
+- Prefer this over `exec` + `ls` for browsing
+
+#### `glob`
+
+```json
+{
+  "session_id": "<id>",
+  "pattern": "**/*.ts",
+  "path": "/home/user/app",
+  "head_limit": 100
+}
+```
+
+- Prefer over `exec` + `find`
+- Uses `rg --files` when available, otherwise `find -name`
+- Skips `.git` / `node_modules` by default
+
+#### `grep`
+
+```json
+{
+  "session_id": "<id>",
+  "pattern": "TODO|FIXME",
+  "path": "/home/user/app",
+  "include": "*.{ts,js}",
+  "case_insensitive": false,
+  "head_limit": 100
+}
+```
+
+- Prefer over `exec` + `rg`/`grep`
+- Output lines: `path:line:text`
+- No matches returns a clear empty message (not a transport error)
+
+#### `upload`
+
+```json
+{
+  "session_id": "<id>",
+  "local_path": "/Users/you/project/config.yaml",
+  "remote_path": "/tmp/ssh-mcp-test/config.yaml",
+  "recursive": true
+}
+```
+
+- Local → remote; uses **rsync** when available (with host key from `hosts.json`), otherwise **SFTP**
+- Directories require recursive (default true)
+- Local path must be under home, cwd, `/tmp`, or `SSH_MCP_LOCAL_ALLOW_PREFIXES`
+- Size limit: `SSH_MCP_MAX_TRANSFER_BYTES` (default 100MB)
+
+#### `download`
+
+```json
+{
+  "session_id": "<id>",
+  "remote_path": "/var/log/app.log",
+  "local_path": "/tmp/app.log",
+  "recursive": false
+}
+```
+
+- Remote → local; same rsync/SFTP fallback and local path allowlist
+
+### Typical agent workflow
+
+```
+start-session → upload (optional) → glob / grep → read-file → edit-file → exec → download (optional) → close-session
 ```
 
 ### Closing Sessions
@@ -390,15 +545,65 @@ Function `execSshCommand(hostId, command, sessionId?)` remains exported for prog
 
 1. **Password** — stored in `hosts.json`; transmitted to `ssh2` during connection.
 2. **Private key** — `keyPath` read at runtime; supports encrypted keys (prompt user to set `SSH_MCP_KEY_PASSPHRASE` before launch if needed).
-3. **SSH agent (fallback)** — if neither password nor key is set and `SSH_AUTH_SOCK` is present, the agent is passed to `ssh2` (`agentForward: true`).
+3. **SSH agent (fallback)** — if neither password nor key is set and `SSH_AUTH_SOCK` is present, the agent is passed to `ssh2`. Agent forwarding is **off** by default (`SSH_MCP_AGENT_FORWARD=1` to enable).
+
+---
+
+## Host key verification
+
+On connect, the server verifies the remote host key (via `ssh2` `hostVerifier`) and stores pins in `~/.ssh-mcp/known_hosts.json` (mode `600`).
+
+| `SSH_MCP_HOST_KEY_POLICY` | Behavior |
+|---------------------------|----------|
+| `accept-new` (default) | Unknown host: trust once and pin. Known host with **changed** key: **reject** (possible MITM). |
+| `strict` | Unknown host: **reject** until you add a pin (or switch policy temporarily). |
+| `off` | No verification (not recommended). |
+
+`rsync` transfers use the same policy family (`StrictHostKeyChecking=accept-new|yes` + `UserKnownHostsFile=~/.ssh-mcp/ssh_known_hosts`).
 
 ---
 
 ## Timeouts & Inactivity Handling
 
-- Each session has a **global inactivity timeout** (default 2 hours). Timer resets whenever a command executes successfully.
-- If the timer elapses, the session cleans up the SSH connection, shell, and resolver buffer, and removes itself from `activeSessions`.
+- Each session has a **global inactivity timeout** (default 2 hours). The timer resets when a command starts and when it finishes.
+- **Long-running commands are not treated as idle**: while a command is still pending, the idle timer is deferred instead of disposing the session.
+- **Per-command timeout** (default **2 minutes**, max **10 minutes**): if a command does not finish in time, the pending call fails, the SSH transport is reset, and the next `exec` will auto-reconnect on the same `session_id`.
+- **Command idle stall** (default 90 seconds without new output): aborts stuck interactive-style hangs earlier than the full command timeout.
+- If the idle timer elapses with no pending command, the session is disposed and removed from `activeSessions`.
 - Command completion uses a UUID marker: `printf '__MCP_DONE__{uuid}%d\n' $?`. Output before the marker is returned; numeric code after the marker becomes the exit status.
+
+### Stability defaults (keepalive & reconnect)
+
+- SSH **application-level keepalive** is enabled by default (`keepaliveInterval` 15s, `keepaliveCountMax` 3) to reduce silent drops by NAT/firewalls.
+- If the TCP/SSH link drops but the session id is still tracked, the next `exec` **auto-reconnects**. **cwd is restored when possible; exported environment variables, shell functions, and background jobs are not.** Failed reconnects use short exponential backoff.
+- Shell readiness is probed after connect (ready marker) so the first command is less likely to include MOTD/prompt noise; each `exec` clears residual buffer first.
+- Command output is capped (default 8MB) to avoid memory blowups.
+- Non-zero exit codes are returned as text with a `[exit_code=N]` prefix (tool call still succeeds). Transport failures still raise errors.
+- `exec` accepts optional `timeout_ms` per call; `session_id` / `sessionId` are accepted as aliases on session tools.
+- On `SIGINT`/`SIGTERM`, all sessions are disposed cleanly.
+- If the MCP process restarts, all in-memory sessions are gone — call `start-session` again.
+- Logs go to **stderr** with prefix `[ssh-mcp]` (connect / disconnect / timeout / dispose).
+- `~/.ssh-mcp/hosts.json` and `known_hosts.json` are written with mode `600`. Encrypted private keys can use `SSH_MCP_KEY_PASSPHRASE`. Agent forwarding is off by default (`SSH_MCP_AGENT_FORWARD=1` to enable).
+
+### Environment variables
+
+| Variable | Default | Meaning |
+|----------|---------|---------|
+| `SSH_MCP_SESSION_TTL_MS` | `7200000` (2h) | Idle TTL before session dispose |
+| `SSH_MCP_COMMAND_TIMEOUT_MS` | `120000` (2m) | Default max wait for a single command (Claude/OpenCode-aligned) |
+| `SSH_MCP_MAX_COMMAND_TIMEOUT_MS` | `600000` (10m) | Hard cap for per-call `timeout_ms` |
+| `SSH_MCP_COMMAND_IDLE_STALL_MS` | `90000` (90s) | Abort if no new command output for this long |
+| `SSH_MCP_KEEPALIVE_INTERVAL_MS` | `15000` (15s) | SSH keepalive interval |
+| `SSH_MCP_KEEPALIVE_COUNT_MAX` | `3` | Failed keepalives before drop |
+| `SSH_MCP_MAX_OUTPUT_BYTES` | `8388608` (8MB) | Max captured output per command |
+| `SSH_MCP_MAX_FILE_READ_BYTES` | `5242880` (5MB) | Max file size for read-file / edit-file |
+| `SSH_MCP_MAX_FILE_WRITE_BYTES` | `5242880` (5MB) | Max content size for write-file / edit-file |
+| `SSH_MCP_MAX_TRANSFER_BYTES` | `104857600` (100MB) | Max total size for upload / download |
+| `SSH_MCP_LOCAL_ALLOW_PREFIXES` | _(home,cwd,/tmp)_ | Extra comma-separated local path prefixes |
+| `SSH_MCP_SHELL_READY_TIMEOUT_MS` | `5000` (5s) | Wait for shell ready marker after connect |
+| `SSH_MCP_HOST_KEY_POLICY` | `accept-new` | `accept-new` \| `strict` \| `off` |
+| `SSH_MCP_KEY_PASSPHRASE` | _(empty)_ | Passphrase for encrypted private keys |
+| `SSH_MCP_AGENT_FORWARD` | _(off)_ | Set to `1` to enable agent forwarding |
 
 ---
 
@@ -406,12 +611,28 @@ Function `execSshCommand(hostId, command, sessionId?)` remains exported for prog
 
 ```
 ssh-mcp/
-├── build/                # Compiled JS output (npm run build)
-├── src/index.ts          # Primary MCP server implementation
-├── test/                 # Vitest tests (CLI-only; integration tests skipped)
+├── build/                     # Compiled JS output (npm run build)
+├── src/
+│   ├── index.ts               # Entry + re-exports
+│   ├── config.ts              # Env defaults, version, logging
+│   ├── hosts.ts               # hosts.json CRUD + ConnectConfig
+│   ├── known-hosts.ts         # Host key pin / verification
+│   ├── session.ts             # PersistentSession (shell + SFTP + transfer)
+│   ├── tools.ts               # MCP tool registration
+│   ├── command.ts             # sanitize, glob/grep builders, interactive guards
+│   ├── file-edit.ts           # exact edit + read formatting
+│   ├── local-path.ts          # upload/download local allowlist
+│   ├── remote-path.ts         # remote path normalize/join
+│   └── util.ts                # shared helpers
+├── test/                      # Vitest (unit + optional integration)
+├── docker-compose.yml         # Optional OpenSSH for integration
+├── scripts/live-file-tools-test.mjs
 ├── package.json
-├── README.md             # This document
-└── ~/.ssh-mcp/hosts.json # Created at runtime (per user)
+└── README.md
+# Runtime (per user):
+#   ~/.ssh-mcp/hosts.json
+#   ~/.ssh-mcp/known_hosts.json
+#   ~/.ssh-mcp/ssh_known_hosts
 ```
 
 ---
@@ -422,30 +643,30 @@ Below is a typical workflow using Claude Code (commands start with `/mcp`), but 
 
 1. **Add host**
    ```
-   /mcp mcp-remote-ssh add-host {"host_id":"host","host":"host.local","username":"user"}
+   /mcp ssh-mcp add-host {"host_id":"host","host":"host.local","username":"user"}
    ```
 
 2. **Start session**
    ```
-   /mcp mcp-remote-ssh start-session {"host_id":"host"}
+   /mcp ssh-mcp start-session {"host_id":"host"}
    ```
    → returns `session_id`
 
 3. **Run commands**
    ```
-   /mcp mcp-remote-ssh exec {"session_id":"<id>","command":"pwd"}
-   /mcp mcp-remote-ssh exec {"session_id":"<id>","command":"ls -la"}
+   /mcp ssh-mcp exec {"session_id":"<id>","command":"pwd"}
+   /mcp ssh-mcp exec {"session_id":"<id>","command":"ls -la"}
    ```
 
 4. **Inspect**
    ```
-   /mcp mcp-remote-ssh list-sessions
-   /mcp mcp-remote-ssh list-hosts
+   /mcp ssh-mcp list-sessions
+   /mcp ssh-mcp list-hosts
    ```
 
 5. **Close session**
    ```
-   /mcp mcp-remote-ssh close-session {"sessionId":"<id>"}
+   /mcp ssh-mcp close-session {"sessionId":"<id>"}
    ```
 
 ---
@@ -458,7 +679,13 @@ Unit tests (Vitest):
 npm run test
 ```
 
-Integration smoke tests for SSH are not included by default because they require external infrastructure. You can manually validate with the workflow above.
+Optional SSH integration (requires Docker + compose service on port 2222):
+
+```bash
+SSH_MCP_INTEGRATION=1 npm test -- test/integration.ssh.test.ts
+```
+
+Without Docker, integration cases skip automatically. Manual live checks can also use `scripts/live-file-tools-test.mjs`.
 
 ---
 
@@ -479,8 +706,10 @@ Integration smoke tests for SSH are not included by default because they require
 
 - Treat `~/.ssh-mcp/hosts.json` as sensitive; it may contain passwords or key paths.
 - Prefer key-based or agent authentication where possible.
-- Limit `hosts.json` permissions: `chmod 600 ~/.ssh-mcp/hosts.json`.
-- Sessions inherit all privileges of the configured SSH user.
+- Host keys are pinned under `~/.ssh-mcp/known_hosts.json` (default policy `accept-new`).
+- Limit config permissions: `chmod 600 ~/.ssh-mcp/hosts.json ~/.ssh-mcp/known_hosts.json`.
+- Sessions inherit all privileges of the configured SSH user; there is no remote path sandbox.
+- Upload/download only allow local paths under home, cwd, `/tmp` (and extras via env).
 - Long-running sessions can be closed manually or rely on the inactivity timeout.
 
 ---
