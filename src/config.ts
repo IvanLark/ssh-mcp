@@ -74,6 +74,30 @@ export const SHELL_READY_TIMEOUT_MS = parsePositiveIntEnv(
   5_000,
 );
 
+/**
+ * 执行前主动 ping shell 的超时（默认 4 秒）。
+ * 用于发现「TCP 还在但 PTY 已僵死」的僵尸 session。
+ */
+export const SHELL_HEALTH_PING_TIMEOUT_MS = parsePositiveIntEnv(
+  'SSH_MCP_SHELL_HEALTH_PING_TIMEOUT_MS',
+  4_000,
+);
+
+/**
+ * 距上次健康活动超过该间隔则在 exec 前做一次 ping（默认 45 秒）。
+ * 刚成功执行过的命令不重复 ping，减少延迟。
+ */
+export const SHELL_HEALTH_PING_INTERVAL_MS = parsePositiveIntEnv(
+  'SSH_MCP_SHELL_HEALTH_PING_INTERVAL_MS',
+  45_000,
+);
+
+/** 超时/stall 发 Ctrl-C 后等待 shell 回落的时间（默认 400ms） */
+export const SHELL_SOFT_RECOVER_WAIT_MS = parsePositiveIntEnv(
+  'SSH_MCP_SHELL_SOFT_RECOVER_WAIT_MS',
+  400,
+);
+
 /** 命令执行中无新输出的停滞超时：默认 90 秒（交互式卡死会更快失败） */
 export const DEFAULT_COMMAND_IDLE_STALL_MS = parsePositiveIntEnv(
   'SSH_MCP_COMMAND_IDLE_STALL_MS',

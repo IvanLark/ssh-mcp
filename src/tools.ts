@@ -216,6 +216,7 @@ export function createMcpServer(): McpServer {
       'Open a persistent SSH session for a saved host_id and return session_id (first line of the result).',
       'Sessions exist ONLY in this MCP process memory — gone after MCP restart, idle timeout, or close-session.',
       'After network drop, the same session_id auto-reconnects: cwd is restored when possible; exported env/vars are NOT.',
+      'Command timeout/stall soft-recovers the shell when possible (keeps session_id); hard disconnect only if shell dies.',
       'Workflow: manage-host action=list → start-session → (exec | read-file | edit-file | …) → close-session when done.',
       'Pass the returned session_id to all subsequent tools.',
     ].join(' '),
@@ -293,7 +294,9 @@ export function createMcpServer(): McpServer {
   server.tool(
     'list-sessions',
     [
-      'List active SSH sessions in this MCP process (id, host, state, cwd, uptime, reconnects, lastCommand).',
+      'List active SSH sessions in this MCP process (id, host, state, cwd, uptime, reconnects, softRecovers, lastIssue, lastCommand).',
+      'state=disconnected means transport dropped but session_id is still valid (next exec auto-reconnects). state=connected is healthy.',
+      'lastIssue / recentEvents help diagnose flaky sessions (timeout soft-recover vs hard disconnect).',
       'Empty after MCP restart or if all sessions were closed / idle-expired.',
       'Use to recover a session_id mid-task, or before close-session.',
     ].join(' '),
@@ -311,13 +314,44 @@ export function createMcpServer(): McpServer {
         const uptimeMs = Date.now() - info.createdAt;
         const minutes = Math.floor(uptimeMs / 60000);
         const seconds = Math.floor((uptimeMs % 60000) / 1000);
+        const healthyAgo =
+          info.lastHealthyAt > 0
+            ? `${Math.floor((Date.now() - info.lastHealthyAt) / 1000)}s_ago`
+            : 'n/a';
+        const recent =
+          info.recentEvents.length > 0
+            ? info.recentEvents
+                .map((e) => `${e.kind}:${e.reason.slice(0, 60)}`)
+                .join('|')
+            : 'none';
         lines.push(
-          `session=${id} host_id=${info.hostId} host=${info.host}:${info.port} user=${info.username} state=${info.state} cwd=${info.remoteCwd ?? 'n/a'} uptime=${minutes}m${seconds}s reconnects=${info.reconnectCount} lastCommand=${info.lastCommand ?? 'n/a'}` +
-            (info.lastDisconnectReason ? ` lastDisconnect=${info.lastDisconnectReason}` : ''),
+          [
+            `session=${id}`,
+            `host_id=${info.hostId}`,
+            `host=${info.host}:${info.port}`,
+            `user=${info.username}`,
+            `state=${info.state}`,
+            `cwd=${info.remoteCwd ?? 'n/a'}`,
+            `uptime=${minutes}m${seconds}s`,
+            `reconnects=${info.reconnectCount}`,
+            `softRecovers=${info.softRecoverCount}`,
+            `lastHealthy=${healthyAgo}`,
+            `lastCommand=${info.lastCommand ?? 'n/a'}`,
+            info.lastIssue ? `lastIssue=${info.lastIssue}` : null,
+            info.lastDisconnectReason && info.state !== 'connected'
+              ? `lastDisconnect=${info.lastDisconnectReason}`
+              : null,
+            `recentEvents=${recent}`,
+          ]
+            .filter(Boolean)
+            .join(' '),
         );
       }
 
-      return text(lines.join('\n') + '\nUse session=… value as session_id for exec and file tools.');
+      return text(
+        lines.join('\n') +
+          '\nUse session=… value as session_id for exec and file tools. state=disconnected still allows exec (auto-reconnect).',
+      );
     },
   );
 
@@ -352,7 +386,9 @@ export function createMcpServer(): McpServer {
       'NON-INTERACTIVE ONLY: no vim/nano/less/top/watch/passwd/REPLs; no git -i / rebase -i / add -i; no nested ssh.',
       `Default timeout ${DEFAULT_COMMAND_TIMEOUT_MS}ms (max ${MAX_COMMAND_TIMEOUT_MS}ms); idle stall ${DEFAULT_COMMAND_IDLE_STALL_MS}ms with no new output aborts early (often a stuck prompt).`,
       'Shell sets GIT_EDITOR=true, PAGER=cat, DEBIAN_FRONTEND=noninteractive. Use -y / batch / -c one-liners for long installs or scripts.',
-      'Non-zero exit codes return as text with [exit_code=N] (session stays open). Transport/timeout failures raise errors. Auto-reconnects if SSH dropped (cwd restored when possible; env vars are NOT).',
+      'Non-zero exit codes return as text with [exit_code=N] (session stays open).',
+      'Timeout / idle-stall / interactive-prompt: soft-recover (Ctrl-C) keeps the SSH session when the shell still responds; only hard-disconnects if shell is dead.',
+      'Before each exec: health check (stream alive + periodic ping). Auto-reconnects if transport dropped (cwd restored when possible; env vars are NOT).',
     ].join(' '),
     {
       session_id: z.string().optional().describe(descSessionId(true)),
@@ -373,15 +409,21 @@ export function createMcpServer(): McpServer {
         });
         return text(formatCommandResult(output, exitCode));
       } catch (err: any) {
-        if (err instanceof McpError) {
-          throw err;
-        }
         const info = session.getInfo();
+        const diag =
+          (info.lastIssue ? ` lastIssue=${info.lastIssue}` : '') +
+          (info.state !== 'connected' && info.lastDisconnectReason
+            ? ` lastDisconnect=${info.lastDisconnectReason}`
+            : '') +
+          ` state=${info.state} reconnects=${info.reconnectCount} softRecovers=${info.softRecoverCount}`;
+        if (err instanceof McpError) {
+          // 保留原错误码，附上 session 诊断，便于 agent 区分 soft-recover 与真 dispose
+          throw new McpError(err.code, `${err.message} | session=${id}${diag}`);
+        }
         throw new McpError(
           ErrorCode.InternalError,
-          `exec failed on session '${id}': ${err?.message ?? err}` +
-            (info.lastDisconnectReason ? ` (last disconnect: ${info.lastDisconnectReason})` : '') +
-            '. Next: list-sessions; if missing, start-session again. Prefer non-interactive commands and file tools.',
+          `exec failed on session '${id}': ${err?.message ?? err} |${diag}. ` +
+            'Next: list-sessions; if missing, start-session again. Prefer non-interactive commands and file tools.',
         );
       }
     },

@@ -31,6 +31,9 @@ export {
   DEFAULT_SEARCH_HEAD_LIMIT,
   DEFAULT_MAX_TRANSFER_BYTES,
   DEFAULT_COMMAND_IDLE_STALL_MS,
+  SHELL_HEALTH_PING_TIMEOUT_MS,
+  SHELL_HEALTH_PING_INTERVAL_MS,
+  SHELL_SOFT_RECOVER_WAIT_MS,
   PACKAGE_VERSION,
 } from './config.js';
 
@@ -77,6 +80,8 @@ export {
   activeSessions,
   getOrCreateSession,
   disposeAllSessions,
+  softRecoverOutcome,
+  shouldPingBeforeExec,
 } from './session.js';
 
 export { execSshCommand };

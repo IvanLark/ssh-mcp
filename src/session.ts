@@ -25,6 +25,9 @@ import {
   DEFAULT_SESSION_TTL_MS,
   MAX_COMMAND_TIMEOUT_MS,
   SHELL_READY_TIMEOUT_MS,
+  SHELL_HEALTH_PING_TIMEOUT_MS,
+  SHELL_HEALTH_PING_INTERVAL_MS,
+  SHELL_SOFT_RECOVER_WAIT_MS,
   MAX_CONNECT_BACKOFF_MS,
   expandPath,
   log,
@@ -51,6 +54,41 @@ export const activeSessions = new Map<string, PersistentSession>();
 
 type SessionState = 'connecting' | 'connected' | 'disconnected' | 'disposed';
 
+/** 断线/软恢复事件（供 list-sessions 与排障） */
+export type SessionStabilityEvent = {
+  at: number;
+  kind: 'hard' | 'soft';
+  reason: string;
+};
+
+/**
+ * 超时/stall 中断后，是否应硬断 transport。
+ * 供单测与策略文档共用：stream 死或 ping 失败 → hard；否则 keep（soft）。
+ */
+export function softRecoverOutcome(input: {
+  streamAlive: boolean;
+  pingOk: boolean;
+}): 'keep' | 'hard' {
+  if (!input.streamAlive) return 'hard';
+  if (!input.pingOk) return 'hard';
+  return 'keep';
+}
+
+/**
+ * 是否应在本条 exec 前做主动 ping。
+ * lastHealthyAt=0 表示从未确认健康（应 ping）；间隔内则跳过。
+ */
+export function shouldPingBeforeExec(
+  lastHealthyAt: number,
+  now: number,
+  intervalMs: number,
+): boolean {
+  if (lastHealthyAt <= 0) return true;
+  return now - lastHealthyAt >= intervalMs;
+}
+
+const DISCONNECT_HISTORY_MAX = 8;
+
 type PendingCommand = {
   resolve: (result: { output: string; exitCode: number }) => void;
   reject: (error: Error) => void;
@@ -62,6 +100,12 @@ type PendingCommand = {
   stallMs: number;
   timer: NodeJS.Timeout | null;
   stallTimer: NodeJS.Timeout | null;
+};
+
+type PingWait = {
+  marker: string;
+  resolve: (ok: boolean) => void;
+  timer: NodeJS.Timeout;
 };
 
 export class PersistentSession {
@@ -83,9 +127,19 @@ export class PersistentSession {
   private readonly createdAt = Date.now();
   private lastCommand: string | null = null;
   private lastDisconnectReason: string | null = null;
+  /** 最近一次稳定性相关问题（即使已 soft-recover / 已重连也保留，便于排障） */
+  private lastIssue: string | null = null;
   private reconnectCount = 0;
+  private softRecoverCount = 0;
   private consecutiveConnectFailures = 0;
   private shellReady = false;
+  /** 最近一次 shell 健康确认时间（命令成功完成或 ping 成功） */
+  private lastHealthyAt = 0;
+  /** 超时/stall 后的软恢复进行中；下一条命令会 await */
+  private softRecoverPromise: Promise<void> | null = null;
+  /** 主动 ping 等待（不走 pendingCommand） */
+  private pingWait: PingWait | null = null;
+  private readonly stabilityEvents: SessionStabilityEvent[] = [];
   /** 远端工作目录（绝对路径），相对路径解析基准 */
   private remoteCwd: string | null = null;
   /** 断线前记住的 cwd，重连后尝试 cd 回去 */
@@ -115,7 +169,11 @@ export class PersistentSession {
       lastCommand: this.lastCommand,
       state: this.state,
       lastDisconnectReason: this.lastDisconnectReason,
+      lastIssue: this.lastIssue,
       reconnectCount: this.reconnectCount,
+      softRecoverCount: this.softRecoverCount,
+      lastHealthyAt: this.lastHealthyAt,
+      recentEvents: this.stabilityEvents.slice(-5),
       remoteCwd: this.remoteCwd,
       disposed: this.state === 'disposed',
     };
@@ -124,6 +182,24 @@ export class PersistentSession {
   /** 读当前状态（避免 TS 在 await 后对 this.state 的错误收窄） */
   private currentState(): SessionState {
     return this.state;
+  }
+
+  /** 是否已连接且 PTY stream 仍可写 */
+  private isFullyConnected(): boolean {
+    return (
+      this.currentState() === 'connected' &&
+      Boolean(this.conn) &&
+      Boolean(this.shell) &&
+      this.shellReady &&
+      this.isShellStreamAlive()
+    );
+  }
+
+  /** 文件/shell 操作前等待软恢复结束，避免与 Ctrl-C/ping 踩同一条 shell */
+  private async awaitSoftRecoverIfNeeded(): Promise<void> {
+    if (this.softRecoverPromise) {
+      await this.softRecoverPromise;
+    }
   }
 
   async ensureConnected(): Promise<void> {
@@ -136,21 +212,54 @@ export class PersistentSession {
       );
     }
 
+    // 状态仍是 connected，但 stream 已僵死 → 先记断线再走重连
     if (this.currentState() === 'connected' && this.conn && this.shell && this.shellReady) {
-      return;
-    }
-
-    // 并发 exec 共用同一次连接过程
-    if (this.connectPromise) {
-      await this.connectPromise;
-      if (this.currentState() === 'connected' && this.conn && this.shell && this.shellReady) {
+      if (this.isShellStreamAlive()) {
         return;
       }
-      throw new McpError(
-        ErrorCode.InternalError,
-        `Session ${this.id} failed to reconnect` +
-          (this.lastDisconnectReason ? ` (reason: ${this.lastDisconnectReason})` : ''),
+      this.markDisconnected(
+        'shell stream dead while state=connected',
+        undefined,
+        this.conn,
+        this.shell,
       );
+    }
+
+    // 并发连接共用同一次 openConnection
+    if (this.connectPromise) {
+      try {
+        await this.connectPromise;
+      } catch {
+        // 下面统一用状态判断；失败原因在 lastDisconnectReason
+      }
+      if (this.isFullyConnected()) {
+        return;
+      }
+      // 连接刚建好 stream 就挂了：记断线后继续走本函数后续重连
+      if (this.currentState() === 'connected' && !this.isShellStreamAlive()) {
+        this.markDisconnected(
+          'shell stream dead right after connect',
+          undefined,
+          this.conn,
+          this.shell,
+        );
+      }
+      // 若仍有进行中的连接（极端：上一次刚结束又有人发起），再等一轮
+      if (this.connectPromise) {
+        try {
+          await this.connectPromise;
+        } catch {
+          // ignore
+        }
+        if (this.isFullyConnected()) {
+          return;
+        }
+      }
+      if (this.isFullyConnected()) {
+        return;
+      }
+      // 没有可复用连接时，继续往下 openConnection（不要在这里直接 throw，
+      // 否则「等别人 connect 失败」的调用方永远没有自己的重试机会）
     }
 
     // 连续失败时短退避，避免 Agent 重试把远端打爆
@@ -262,6 +371,7 @@ export class PersistentSession {
         this.shellReady = true;
         this.state = 'connected';
         this.lastDisconnectReason = null;
+        this.lastHealthyAt = Date.now();
         this.resetInactivityTimer();
         log('info', 'SSH session connected', {
           session: this.id,
@@ -391,6 +501,21 @@ export class PersistentSession {
    */
   private appendOutput(data: string): void {
     this.buffer += data;
+
+    // 主动健康 ping 的完成标记（不走 pendingCommand）
+    if (this.pingWait) {
+      const idx = this.buffer.indexOf(this.pingWait.marker);
+      if (idx !== -1) {
+        const wait = this.pingWait;
+        this.pingWait = null;
+        clearTimeout(wait.timer);
+        this.buffer = this.buffer.slice(idx + wait.marker.length).replace(/^\r?\n/, '');
+        this.lastHealthyAt = Date.now();
+        wait.resolve(true);
+        return;
+      }
+    }
+
     if (this.pendingCommand) {
       this.pendingCommand.lastOutputAt = Date.now();
       // 输出到达后重置停滞计时（沿用本命令的 stallMs）
@@ -445,7 +570,9 @@ export class PersistentSession {
     command: string,
     options?: { timeoutMs?: number; allowInteractive?: boolean },
   ): Promise<{ output: string; exitCode: number }> {
+    await this.awaitSoftRecoverIfNeeded();
     await this.ensureConnected();
+    await this.ensureShellHealthy();
 
     if (!this.shell || !this.shellReady) {
       throw new McpError(ErrorCode.InternalError, 'SSH shell not ready');
@@ -540,7 +667,14 @@ export class PersistentSession {
     this.state = 'disposed';
     this.shellReady = false;
     this.lastDisconnectReason = reason;
+    this.lastIssue = reason;
     this.connectionGeneration += 1;
+    if (this.pingWait) {
+      clearTimeout(this.pingWait.timer);
+      const wait = this.pingWait;
+      this.pingWait = null;
+      wait.resolve(false);
+    }
     this.detachTransport({ rejectPending: true, clearIdleTimer: true });
     this.onDispose?.(this.id);
   }
@@ -616,6 +750,7 @@ export class PersistentSession {
         output: finalOutput,
         exitCode: Number.isNaN(exitCode) ? 0 : exitCode,
       });
+      this.lastHealthyAt = Date.now();
       this.resetInactivityTimer();
       return;
     }
@@ -634,27 +769,15 @@ export class PersistentSession {
       command: command.slice(0, 120),
     });
 
-    // 尽量打断远端命令，再强制断线以便下次干净重连
-    try {
-      this.shell?.write('\x03');
-    } catch {
-      // ignore
-    }
-
     const err = new McpError(
       ErrorCode.InternalError,
       `Command timed out after ${timeoutMs}ms: ${command.slice(0, 200)}. ` +
-        'Session will reconnect on next exec. ' +
+        'Shell will try soft-recover (Ctrl-C) without tearing down the SSH session when possible. ' +
         'If the command is long-running and not waiting for interactive input, retry with a larger timeout_ms ' +
         `(max ${MAX_COMMAND_TIMEOUT_MS}ms). Prefer non-interactive flags (-y, -c, batch mode) or file tools.`,
     );
     this.rejectPending(err);
-    this.markDisconnected(
-      `command timeout: ${command.slice(0, 80)}`,
-      undefined,
-      this.conn,
-      this.shell,
-    );
+    this.scheduleSoftRecover(`command timeout: ${command.slice(0, 80)}`);
   }
 
   private rejectPending(error: Error): void {
@@ -717,15 +840,11 @@ export class PersistentSession {
       `Command produced no output for ${stallMs}ms and appears stuck ` +
         `(often an interactive prompt). Partial output may be incomplete. ` +
         `Command: ${cmd.slice(0, 200)}. ` +
+        'Shell will try soft-recover (Ctrl-C) without tearing down the SSH session when possible. ' +
         'Use non-interactive flags, file tools, or pass a larger timeout_ms / SSH_MCP_COMMAND_IDLE_STALL_MS.',
     );
     this.rejectPending(err);
-    this.markDisconnected(
-      `command idle stall: ${cmd.slice(0, 80)}`,
-      undefined,
-      this.conn,
-      this.shell,
-    );
+    this.scheduleSoftRecover(`command idle stall: ${cmd.slice(0, 80)}`);
   }
 
   private handleInteractiveStall(promptLabel: string): void {
@@ -736,24 +855,218 @@ export class PersistentSession {
       prompt: promptLabel,
       command: cmd.slice(0, 120),
     });
-    try {
-      this.shell?.write('\x03');
-    } catch {
-      // ignore
-    }
     const err = new McpError(
       ErrorCode.InvalidParams,
       `Detected interactive prompt (${promptLabel}) while running: ${cmd.slice(0, 200)}. ` +
-        'MCP exec cannot answer prompts. Use non-interactive flags (-y, DEBIAN_FRONTEND=noninteractive), ' +
+        'MCP exec cannot answer prompts. Shell will try soft-recover (Ctrl-C). ' +
+        'Use non-interactive flags (-y, DEBIAN_FRONTEND=noninteractive), ' +
         'file tools, or avoid editors/pagers/REPLs.',
     );
     this.rejectPending(err);
+    this.scheduleSoftRecover(`interactive prompt: ${promptLabel}`);
+  }
+
+  // -----------------------------------------------------------------------
+  // 稳定性：探活 / 软恢复 / 事件记录
+  // -----------------------------------------------------------------------
+
+  private pushStabilityEvent(kind: 'hard' | 'soft', reason: string): void {
+    this.stabilityEvents.push({ at: Date.now(), kind, reason });
+    if (this.stabilityEvents.length > DISCONNECT_HISTORY_MAX) {
+      this.stabilityEvents.splice(0, this.stabilityEvents.length - DISCONNECT_HISTORY_MAX);
+    }
+  }
+
+  /** PTY stream 是否仍可写（比 state 字段更贴近真实情况） */
+  private isShellStreamAlive(): boolean {
+    const shell = this.shell;
+    if (!shell || !this.shellReady) return false;
+    // ssh2 ClientChannel 继承 Node Duplex
+    if (shell.destroyed || shell.writableEnded || !shell.writable) return false;
+    return true;
+  }
+
+  /**
+   * 执行前健康检查：stream 死了就重连；空闲较久则主动 ping。
+   */
+  private async ensureShellHealthy(): Promise<void> {
+    if (this.currentState() === 'disposed') {
+      throw new McpError(ErrorCode.InternalError, `Session ${this.id} has been disposed`);
+    }
+
+    if (!this.isShellStreamAlive() || this.currentState() !== 'connected') {
+      if (this.currentState() === 'connected') {
+        this.markDisconnected(
+          'shell unhealthy before exec',
+          undefined,
+          this.conn,
+          this.shell,
+        );
+      }
+      await this.ensureConnected();
+      return;
+    }
+
+    const now = Date.now();
+    if (!shouldPingBeforeExec(this.lastHealthyAt, now, SHELL_HEALTH_PING_INTERVAL_MS)) {
+      return;
+    }
+
+    const idleMs = this.lastHealthyAt > 0 ? now - this.lastHealthyAt : null;
+    log('info', 'Shell health ping before exec', {
+      session: this.id,
+      idleMs,
+    });
+    const ok = await this.pingShell(SHELL_HEALTH_PING_TIMEOUT_MS);
+    if (ok) {
+      return;
+    }
+
+    log('warn', 'Shell health ping failed; reconnecting', { session: this.id });
     this.markDisconnected(
-      `interactive prompt: ${promptLabel}`,
+      'shell health ping failed',
       undefined,
       this.conn,
       this.shell,
     );
+    await this.ensureConnected();
+  }
+
+  /** 向 shell 写 printf 标记，确认 PTY 仍响应 */
+  private pingShell(timeoutMs: number): Promise<boolean> {
+    if (!this.isShellStreamAlive() || this.pendingCommand || this.pingWait) {
+      return Promise.resolve(false);
+    }
+
+    const shell = this.shell!;
+    const marker = `__MCP_PING__${randomUUID()}__`;
+
+    return new Promise<boolean>((resolve) => {
+      let settled = false;
+      const finish = (ok: boolean) => {
+        if (settled) return;
+        settled = true;
+        if (this.pingWait?.marker === marker) {
+          this.pingWait = null;
+        }
+        clearTimeout(timer);
+        resolve(ok);
+      };
+
+      const timer = setTimeout(() => {
+        finish(false);
+      }, timeoutMs);
+
+      this.pingWait = {
+        marker,
+        timer,
+        resolve: (ok) => {
+          finish(ok);
+        },
+      };
+
+      // 丢掉旧噪声，只等本次 marker
+      this.buffer = '';
+      try {
+        shell.write(`printf '%s\\n' '${marker}'\n`, (err) => {
+          if (err) {
+            finish(false);
+          }
+        });
+      } catch {
+        finish(false);
+      }
+    });
+  }
+
+  /** 超时/stall/交互提示后调度软恢复（不阻塞 reject 返回给调用方） */
+  private scheduleSoftRecover(reason: string): void {
+    this.lastIssue = reason;
+    const prev = this.softRecoverPromise;
+    const run = (prev ?? Promise.resolve())
+      .catch(() => undefined)
+      .then(() => this.trySoftRecoverShell(reason))
+      .finally(() => {
+        if (this.softRecoverPromise === run) {
+          this.softRecoverPromise = null;
+        }
+      });
+    this.softRecoverPromise = run;
+  }
+
+  /**
+   * 尽量用 Ctrl-C 打断并保留 SSH/shell；只有 stream 已死或 ping 失败才 hard disconnect。
+   * 这是相对 skill「每条命令独立 channel」的折中：少拆连接，降低「跑几条就断」的体感。
+   */
+  private async trySoftRecoverShell(reason: string): Promise<void> {
+    if (this.state === 'disposed') {
+      return;
+    }
+
+    // 已经 hard 断线：事件已在 markDisconnected 记过，这里不再重复记 hard
+    if (this.currentState() === 'disconnected' || !this.shell) {
+      this.lastIssue = reason;
+      return;
+    }
+
+    if (!this.isShellStreamAlive()) {
+      this.markDisconnected(reason, undefined, this.conn, this.shell);
+      return;
+    }
+
+    log('info', 'Shell soft-recover: sending Ctrl-C', {
+      session: this.id,
+      reason: reason.slice(0, 160),
+    });
+
+    try {
+      this.shell.write('\x03');
+      // 连发两次 Ctrl-C：部分程序第一次只中断内层
+      this.shell.write('\x03');
+      this.shell.write('\n');
+    } catch {
+      this.markDisconnected(`${reason} (interrupt write failed)`, undefined, this.conn, this.shell);
+      return;
+    }
+
+    await sleep(SHELL_SOFT_RECOVER_WAIT_MS);
+
+    // await 后重新读 state，避免 TS 窄化导致误判
+    const afterWait = this.currentState();
+    if (afterWait === 'disposed' || afterWait === 'disconnected') {
+      return;
+    }
+
+    // 清掉超时命令残留输出（含迟到的 DONE marker）
+    this.buffer = '';
+
+    if (!this.isShellStreamAlive()) {
+      this.markDisconnected(`${reason} (shell died after interrupt)`, undefined, this.conn, this.shell);
+      return;
+    }
+
+    const pingOk = await this.pingShell(SHELL_HEALTH_PING_TIMEOUT_MS);
+    if (softRecoverOutcome({ streamAlive: true, pingOk }) === 'hard') {
+      this.markDisconnected(
+        `${reason} (shell unresponsive after interrupt)`,
+        undefined,
+        this.conn,
+        this.shell,
+      );
+      return;
+    }
+
+    // ping 成功后的迟到输出也丢掉，避免污染下一条命令
+    this.buffer = '';
+    this.softRecoverCount += 1;
+    this.lastIssue = `soft-recovered: ${reason}`;
+    this.pushStabilityEvent('soft', reason);
+    this.resetInactivityTimer();
+    log('info', 'Shell soft-recovered; session kept open', {
+      session: this.id,
+      softRecoverCount: this.softRecoverCount,
+      reason: reason.slice(0, 160),
+    });
   }
 
   /**
@@ -787,7 +1100,18 @@ export class PersistentSession {
 
     const previous = this.state;
     this.lastDisconnectReason = reason;
+    this.lastIssue = reason;
+    this.pushStabilityEvent('hard', reason);
     this.shellReady = false;
+
+    // 取消进行中的 ping
+    if (this.pingWait) {
+      clearTimeout(this.pingWait.timer);
+      const wait = this.pingWait;
+      this.pingWait = null;
+      wait.resolve(false);
+    }
+
     // 记住断线前 cwd，重连后尝试恢复；当前 remoteCwd 先清空
     if (this.remoteCwd) {
       this.preferredCwd = this.remoteCwd;
@@ -880,6 +1204,8 @@ export class PersistentSession {
   }
 
   private async ensureSftp(): Promise<SFTPWrapper> {
+    // soft-recover 可能 hard-disconnect 并拆掉 conn；文件操作前先等它结束
+    await this.awaitSoftRecoverIfNeeded();
     await this.ensureConnected();
     if (this.sftp) {
       return this.sftp;
