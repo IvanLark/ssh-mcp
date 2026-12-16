@@ -145,21 +145,24 @@ export function buildShellNonInteractiveInit(): string {
  */
 export function detectInteractivePrompt(output: string): string | null {
   if (!output) return null;
-  // 只看尾部，减少误报
-  const tail = output.slice(-2000);
+  // 只看最后一个非空行（去掉尾部空白），避免正常日志正文里的 yes/no 字样误触发 Ctrl-C
+  const tail = output.slice(-500).replace(/\r/g, '').replace(/\s+$/, '');
+  if (!tail) return null;
+  const lastLine = tail.slice(tail.lastIndexOf('\n') + 1);
+  if (!lastLine.trim()) return null;
   const patterns: Array<{ re: RegExp; label: string }> = [
-    { re: /password\s*[:=]\s*$/im, label: 'password prompt' },
-    { re: /(?:enter\s+)?(?:current|old|new|login)?\s*password\s*[:=?]?\s*$/im, label: 'password prompt' },
-    { re: /\(yes\/no\/\[fingerprint\]\)\s*\??\s*$/im, label: 'SSH host confirmation' },
-    { re: /\byes\/no\b.*\?\s*$/im, label: 'yes/no confirmation' },
-    { re: /\[Y\/n\]\s*$/m, label: 'Y/n confirmation' },
-    { re: /\[y\/N\]\s*$/m, label: 'y/N confirmation' },
-    { re: /--More--\s*$/m, label: 'pager (more)' },
+    { re: /\bpassword\s*[:=?]\s*$/i, label: 'password prompt' },
+    { re: /\benter\s+(?:current\s+|old\s+|new\s+|login\s+)?password\s*[:=?]?\s*$/i, label: 'password prompt' },
+    { re: /\(yes\/no\/\[fingerprint\]\)\s*\??$/i, label: 'SSH host confirmation' },
+    { re: /\byes\/no\b.*\?$/i, label: 'yes/no confirmation' },
+    { re: /\[Y\/n\]\s*$/i, label: 'Y/n confirmation' },
+    { re: /\[y\/N\]\s*$/i, label: 'y/N confirmation' },
+    { re: /--More--$/i, label: 'pager (more)' },
     { re: /\bpress\s+(?:any\s+)?key\b/i, label: 'press-any-key prompt' },
-    { re: /\bDo you want to continue\b.*\?\s*$/im, label: 'continue confirmation' },
+    { re: /\bDo you want to continue\b.*\?$/i, label: 'continue confirmation' },
   ];
   for (const p of patterns) {
-    if (p.re.test(tail)) return p.label;
+    if (p.re.test(lastLine)) return p.label;
   }
   return null;
 }

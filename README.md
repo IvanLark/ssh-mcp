@@ -48,6 +48,8 @@ The server is implemented in TypeScript on top of the official [@modelcontextpro
 - **Timeout & cleanup safeguards:** sessions auto-close after prolonged inactivity; long-running commands defer idle dispose; each command has its own timeout.
 - **Interactive-command guard (Claude/OpenCode-inspired):** refuses TUI/REPL/`git -i`; shell init sets `GIT_EDITOR=true`, `PAGER=cat`, `DEBIAN_FRONTEND=noninteractive`; detects password/yes-no prompts; idle-stall fails faster than full command timeout. Default command timeout **2 minutes** (max 10 minutes).
 - **Keepalive & auto-reconnect:** SSH keepalives reduce silent drops; if the link dies but the session id remains, the next `exec` reconnects automatically (**cwd restored when possible; exported env is not**).
+- **Background jobs:** `exec background=true` runs detached on the remote host (`job` tool: status/logs/wait/kill/list/clean); survives SSH drops and MCP restarts. Remote job dirs/logs use mode 700/600; `job action=clean` removes jobs older than 7 days by default.
+- **Large output spill:** outputs over 64KB or 2000 lines are written to `~/.ssh-mcp/outputs/*.log`; MCP returns a summary, first/last lines, and the path.
 - **Structured listings:** query active sessions and saved hosts directly from the MCP client.
 
 ---
@@ -369,8 +371,9 @@ Tool: **`exec`**
 - **Non-interactive only** (harder than Claude/OpenCode soft prompt rules): editors/pagers/monitors (`vim`, `nano`, `less`, `top`, `watch`), bare REPLs, `passwd`, nested `ssh`, and **git interactive** (`rebase -i`, `add -i`, `clean -i`, any `git … -i`) are **rejected immediately**. Prefer `read-file` / `edit-file` / batch flags (`-y`, `python -c`, …).
 - **Shell env on connect:** `GIT_EDITOR=true`, `EDITOR=true`, `PAGER=cat`, `DEBIAN_FRONTEND=noninteractive` (same idea as Claude setting `GIT_EDITOR=true` so git never opens vim).
 - **Default timeout 2 minutes** (Claude/OpenCode default); per-call `timeout_ms` up to **10 minutes** max. Timeout error text notes: only raise timeout if the job is long and **not** waiting for interactive input.
-- **Idle stall:** if a command produces **no new output** for `SSH_MCP_COMMAND_IDLE_STALL_MS` (default 90s), exec fails early (Ctrl-C + transport reset). Password / yes-no style prompts in the output are also aborted.
-- Long builds that print progress periodically are fine; silent long jobs may need a larger `timeout_ms` / stall setting or progress output.
+- **Background jobs:** set `background: true` for long/silent/large-log commands (builds, deploys, tail-buffered pipes). Returns `job_id` immediately; manage with the `job` tool (`action=status|logs|wait|kill|list`).
+- **Idle stall:** disabled by default (only `timeout_ms` decides foreground lifetime). Set `SSH_MCP_COMMAND_IDLE_STALL_MS` to re-enable early abort on silent commands. Interactive password/yes-no prompts at end of output still abort quickly.
+- **Large output:** over `SSH_MCP_MAX_INLINE_OUTPUT_BYTES` (64KB) or `SSH_MCP_MAX_INLINE_OUTPUT_LINES` (2000), full output is saved locally under `~/.ssh-mcp/outputs/` and the result shows a summary + path + head/tail lines.
 
 Example output (success):
 
@@ -416,10 +419,12 @@ These mirror Claude Code / OpenCode local tools. Prefer them over `exec` + `cat`
 ```
 
 - Overwrites existing files; creates parent dirs by default
-- Writes via temp file + rename when possible
+- Existing files are overwritten in place (preserves inode, mode, owner — bind-mount friendly); new files use temp + rename
 - Prefer `edit-file` for small changes to existing files
 
 #### `edit-file`
+
+`edit-file` writes in place (preserves inode, mode, owner — safe for single-file Docker bind mounts; no container restart needed for content visibility, though the app should reload).
 
 ```json
 {
@@ -558,8 +563,8 @@ On connect, the server verifies the remote host key (via `ssh2` `hostVerifier`) 
 
 - Each session has a **global inactivity timeout** (default 2 hours). The timer resets when a command starts and when it finishes.
 - **Long-running commands are not treated as idle**: while a command is still pending, the idle timer is deferred instead of disposing the session.
-- **Per-command timeout** (default **2 minutes**, max **10 minutes**): if a command does not finish in time, the pending call fails, the SSH transport is reset, and the next `exec` will auto-reconnect on the same `session_id`.
-- **Command idle stall** (default 90 seconds without new output): aborts stuck interactive-style hangs earlier than the full command timeout.
+- **Per-command timeout** (default **2 minutes**, max **10 minutes**): if a command does not finish in time, it is interrupted, partial output is saved under `~/.ssh-mcp/outputs/` and its path + tail are returned in the error; soft-recover is attempted and the same `session_id` auto-reconnects if the transport dropped. Use `background: true` for longer jobs.
+- **Command idle stall:** disabled by default; optionally set `SSH_MCP_COMMAND_IDLE_STALL_MS` to abort early when no output arrives.
 - If the idle timer elapses with no pending command, the session is disposed and removed from `activeSessions`.
 - Command completion uses a UUID marker: `printf '__MCP_DONE__{uuid}%d\n' $?`. Output before the marker is returned; numeric code after the marker becomes the exit status.
 
@@ -568,7 +573,7 @@ On connect, the server verifies the remote host key (via `ssh2` `hostVerifier`) 
 - SSH **application-level keepalive** is enabled by default (`keepaliveInterval` 15s, `keepaliveCountMax` 3) to reduce silent drops by NAT/firewalls.
 - If the TCP/SSH link drops but the session id is still tracked, the next `exec` **auto-reconnects**. **cwd is restored when possible; exported environment variables, shell functions, and background jobs are not.** Failed reconnects use short exponential backoff.
 - Shell readiness is probed after connect (ready marker) so the first command is less likely to include MOTD/prompt noise; each `exec` clears residual buffer first.
-- Command output is capped (default 8MB) to avoid memory blowups.
+- Command output is streamed to a local `.log` file once it exceeds the inline threshold; overflowing no longer tears down the session.
 - Non-zero exit codes are returned as text with a `[exit_code=N]` prefix (tool call still succeeds). Transport failures still raise errors.
 - `exec` accepts optional `timeout_ms` per call; `session_id` / `sessionId` are accepted as aliases on session tools.
 - On `SIGINT`/`SIGTERM`, all sessions are disposed cleanly.
@@ -583,10 +588,12 @@ On connect, the server verifies the remote host key (via `ssh2` `hostVerifier`) 
 | `SSH_MCP_SESSION_TTL_MS` | `7200000` (2h) | Idle TTL before session dispose |
 | `SSH_MCP_COMMAND_TIMEOUT_MS` | `120000` (2m) | Default max wait for a single command (Claude/OpenCode-aligned) |
 | `SSH_MCP_MAX_COMMAND_TIMEOUT_MS` | `600000` (10m) | Hard cap for per-call `timeout_ms` |
-| `SSH_MCP_COMMAND_IDLE_STALL_MS` | `90000` (90s) | Abort if no new command output for this long |
+| `SSH_MCP_COMMAND_IDLE_STALL_MS` | `0` (disabled) | Optional early abort if no new output for this long |
+| `SSH_MCP_MAX_INLINE_OUTPUT_BYTES` | `65536` (64KB) | Larger exec output spills to local `.log` |
+| `SSH_MCP_MAX_INLINE_OUTPUT_LINES` | `2000` | More lines than this also spills to local `.log` |
 | `SSH_MCP_KEEPALIVE_INTERVAL_MS` | `15000` (15s) | SSH keepalive interval |
 | `SSH_MCP_KEEPALIVE_COUNT_MAX` | `3` | Failed keepalives before drop |
-| `SSH_MCP_MAX_OUTPUT_BYTES` | `8388608` (8MB) | Max captured output per command |
+| `SSH_MCP_MAX_OUTPUT_BYTES` | `8388608` (8MB) | Legacy memory cap (overflow now spills instead of disconnecting) |
 | `SSH_MCP_MAX_FILE_READ_BYTES` | `5242880` (5MB) | Max file size for read-file / edit-file |
 | `SSH_MCP_MAX_FILE_WRITE_BYTES` | `5242880` (5MB) | Max content size for write-file / edit-file |
 | `SSH_MCP_MAX_TRANSFER_BYTES` | `104857600` (100MB) | Max total size for upload / download |

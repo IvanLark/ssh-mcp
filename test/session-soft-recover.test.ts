@@ -2,6 +2,7 @@ import { describe, expect, it } from 'vitest';
 import {
   softRecoverOutcome,
   shouldPingBeforeExec,
+  DEFAULT_COMMAND_IDLE_STALL_MS,
   SHELL_HEALTH_PING_TIMEOUT_MS,
   SHELL_HEALTH_PING_INTERVAL_MS,
   SHELL_SOFT_RECOVER_WAIT_MS,
@@ -42,6 +43,12 @@ describe('shouldPingBeforeExec', () => {
 });
 
 describe('stability defaults', () => {
+  it('disables idle stall by default so silent long commands are only governed by timeout', () => {
+    if (!process.env.SSH_MCP_COMMAND_IDLE_STALL_MS) {
+      expect(DEFAULT_COMMAND_IDLE_STALL_MS).toBe(0);
+    }
+  });
+
   it('exports positive soft-recover and ping defaults', () => {
     expect(SHELL_HEALTH_PING_TIMEOUT_MS).toBeGreaterThan(0);
     expect(SHELL_HEALTH_PING_INTERVAL_MS).toBeGreaterThan(0);

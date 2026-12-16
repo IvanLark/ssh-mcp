@@ -3,15 +3,26 @@ import { McpError, ErrorCode } from '@modelcontextprotocol/sdk/types.js';
 import { z } from 'zod';
 import { randomUUID } from 'crypto';
 import {
-  DEFAULT_COMMAND_IDLE_STALL_MS,
   DEFAULT_COMMAND_TIMEOUT_MS,
   DEFAULT_READ_LINE_LIMIT,
   DEFAULT_SEARCH_HEAD_LIMIT,
   MAX_COMMAND_TIMEOUT_MS,
   PACKAGE_VERSION,
 } from './config.js';
-import { sanitizeCommand } from './command.js';
-import { formatCommandResult, resolveSessionId } from './util.js';
+import { sanitizeCommand, detectInteractiveCommand } from './command.js';
+import { resolveSessionId } from './util.js';
+import { formatExecOutputForModel } from './output.js';
+import {
+  cleanOldJobs,
+  getJobLogs,
+  getJobStatus,
+  killJob,
+  launchBackgroundJob,
+  listJobMeta,
+  readJobMeta,
+  waitJob,
+  type JobMeta,
+} from './jobs.js';
 import { readHosts, writeHosts, getHostConfig } from './hosts.js';
 import {
   activeSessions,
@@ -83,14 +94,10 @@ export function createMcpServer(): McpServer {
   server.tool(
     'manage-host',
     [
-      'Create/list/update/delete SSH host profiles stored in ~/.ssh-mcp/hosts.json (mode 600).',
-      'One tool for all host CRUD: set action=list|add|edit|remove.',
-      'Typical workflow: manage-host action=list (or add) → start-session → exec / file tools → close-session.',
-      'Prefer keyPath or SSH agent over password (passwords are stored in plaintext JSON).',
-      'If neither password nor keyPath is set on add, the server uses SSH_AUTH_SOCK agent when available.',
-      'Does NOT open a session; call start-session after add. remove does NOT close active sessions — close-session first if needed.',
-      'action=list: no other fields required. action=add: requires host_id, host, username. action=edit|remove: requires host_id; edit is partial (only pass fields to change).',
-      'After edit, existing sessions keep old credentials until close-session + start-session.',
+      'CRUD SSH host profiles in ~/.ssh-mcp/hosts.json (mode 600). One tool, action=list|add|edit|remove.',
+      'add needs host_id, host, username; optional port (22), keyPath (preferred) or password (plaintext). Without either, SSH agent is used if available.',
+      'list: no extra fields. edit/remove: host_id required; edit is partial. Does NOT open/close sessions; edited creds apply only to new sessions.',
+      'Workflow: manage-host list/add → start-session → exec/file tools → close-session.',
     ].join(' '),
     {
       action: z
@@ -213,12 +220,9 @@ export function createMcpServer(): McpServer {
   server.tool(
     'start-session',
     [
-      'Open a persistent SSH session for a saved host_id and return session_id (first line of the result).',
-      'Sessions exist ONLY in this MCP process memory — gone after MCP restart, idle timeout, or close-session.',
-      'After network drop, the same session_id auto-reconnects: cwd is restored when possible; exported env/vars are NOT.',
-      'Command timeout/stall soft-recovers the shell when possible (keeps session_id); hard disconnect only if shell dies.',
-      'Workflow: manage-host action=list → start-session → (exec | read-file | edit-file | …) → close-session when done.',
-      'Pass the returned session_id to all subsequent tools.',
+      'Open a persistent SSH session for a saved host_id; first result line is session_id.',
+      'Sessions live only in this MCP process (lost on MCP restart, idle timeout, close-session). Same session_id auto-reconnects after drop; cwd restored when possible, exported env/vars are NOT.',
+      'Pass session_id to all following tools. Workflow: manage-host list → start-session → exec/file tools → close-session.',
     ].join(' '),
     {
       host_id: z.string().describe(descHostId + ' Host to connect.'),
@@ -294,11 +298,9 @@ export function createMcpServer(): McpServer {
   server.tool(
     'list-sessions',
     [
-      'List active SSH sessions in this MCP process (id, host, state, cwd, uptime, reconnects, softRecovers, lastIssue, lastCommand).',
-      'state=disconnected means transport dropped but session_id is still valid (next exec auto-reconnects). state=connected is healthy.',
-      'lastIssue / recentEvents help diagnose flaky sessions (timeout soft-recover vs hard disconnect).',
-      'Empty after MCP restart or if all sessions were closed / idle-expired.',
-      'Use to recover a session_id mid-task, or before close-session.',
+      'List active sessions: id, host, state, cwd, uptime, reconnects, softRecovers, lastCommand/lastOutcome, lastIssue.',
+      'state=disconnected still accepts exec on the same session_id (auto-reconnect). Empty after MCP restart or close/idle dispose.',
+      'Use to recover a session_id or inspect flaky sessions.',
     ].join(' '),
     {},
     async () => {
@@ -310,6 +312,8 @@ export function createMcpServer(): McpServer {
 
       const lines: string[] = [];
       for (const [id, session] of activeSessions.entries()) {
+        // 内部 job 会话不展示给用户，避免干扰
+        if (id.startsWith('job:')) continue;
         const info = session.getInfo();
         const uptimeMs = Date.now() - info.createdAt;
         const minutes = Math.floor(uptimeMs / 60000);
@@ -337,6 +341,7 @@ export function createMcpServer(): McpServer {
             `softRecovers=${info.softRecoverCount}`,
             `lastHealthy=${healthyAgo}`,
             `lastCommand=${info.lastCommand ?? 'n/a'}`,
+            info.lastCommandOutcome ? `lastOutcome=${info.lastCommandOutcome}` : null,
             info.lastIssue ? `lastIssue=${info.lastIssue}` : null,
             info.lastDisconnectReason && info.state !== 'connected'
               ? `lastDisconnect=${info.lastDisconnectReason}`
@@ -348,6 +353,11 @@ export function createMcpServer(): McpServer {
         );
       }
 
+      if (lines.length === 0) {
+        return text(
+          'No active sessions (background jobs are managed with job action=list). Next: start-session with a host_id from manage-host action=list.',
+        );
+      }
       return text(
         lines.join('\n') +
           '\nUse session=… value as session_id for exec and file tools. state=disconnected still allows exec (auto-reconnect).',
@@ -358,9 +368,7 @@ export function createMcpServer(): McpServer {
   server.tool(
     'close-session',
     [
-      'Dispose a persistent SSH session and free the remote shell/SFTP connection.',
-      'Call when the task on that host is finished. After close, the session_id is invalid — start-session for a new one.',
-      'Does not remove the host profile (use manage-host action=remove for that).',
+      'Dispose a session and free its shell/SFTP connection; session_id becomes invalid. Host profile is kept (use manage-host remove to delete it).',
     ].join(' '),
     {
       sessionId: z.string().optional().describe(descSessionId(false)),
@@ -381,14 +389,11 @@ export function createMcpServer(): McpServer {
   server.tool(
     'exec',
     [
-      'Execute a non-interactive shell command on an existing SSH session (like Claude Bash / OpenCode shell).',
-      'Prefer specialized tools: read-file/edit-file/write-file for files; glob/grep for search; list-dir for browsing — do NOT use exec+cat/sed/find/rg for those.',
-      'NON-INTERACTIVE ONLY: no vim/nano/less/top/watch/passwd/REPLs; no git -i / rebase -i / add -i; no nested ssh.',
-      `Default timeout ${DEFAULT_COMMAND_TIMEOUT_MS}ms (max ${MAX_COMMAND_TIMEOUT_MS}ms); idle stall ${DEFAULT_COMMAND_IDLE_STALL_MS}ms with no new output aborts early (often a stuck prompt).`,
-      'Shell sets GIT_EDITOR=true, PAGER=cat, DEBIAN_FRONTEND=noninteractive. Use -y / batch / -c one-liners for long installs or scripts.',
-      'Non-zero exit codes return as text with [exit_code=N] (session stays open).',
-      'Timeout / idle-stall / interactive-prompt: soft-recover (Ctrl-C) keeps the SSH session when the shell still responds; only hard-disconnects if shell is dead.',
-      'Before each exec: health check (stream alive + periodic ping). Auto-reconnects if transport dropped (cwd restored when possible; env vars are NOT).',
+      'Run a non-interactive shell command on a session. Prefer file/search tools over exec+cat/sed/find.',
+      'For long/silent/large-log commands (builds, deploys, sleeps, tail-buffered pipes) set background=true: returns job_id immediately and keeps running even if SSH/MCP drops; manage with job tool.',
+      'No editors/pagers/REPLs/passwd/nested ssh/git -i; use -y/batch flags. Shell sets GIT_EDITOR=true, PAGER=cat, DEBIAN_FRONTEND=noninteractive.',
+      'Foreground timeout default 120s, max 600s: on timeout the command is interrupted (partial output log returned); for longer jobs use background=true or raise timeout_ms. No idle-kill by default. Non-zero exit returns as [exit_code=N] and session stays open.',
+      'Output over 64KB/2000 lines is saved to ~/.ssh-mcp/outputs/*.log; result shows summary, head/tail and path. On disconnect same session_id auto-reconnects; a running command has unknown outcome — verify remote state before retrying.',
     ].join(' '),
     {
       session_id: z.string().optional().describe(descSessionId(true)),
@@ -397,17 +402,51 @@ export function createMcpServer(): McpServer {
         'Non-interactive shell command (builds, package managers, git without -i, tests). Prefer file/search tools over cat/sed/find. Never use editors, pagers, or git -i.',
       ),
       timeout_ms: z.number().int().positive().optional().describe(
-        `Optional timeout in ms (default ${DEFAULT_COMMAND_TIMEOUT_MS}, max ${MAX_COMMAND_TIMEOUT_MS}). Only increase for long non-interactive jobs that still emit progress; not for waiting on prompts.`,
+        `Foreground timeout in ms (default ${DEFAULT_COMMAND_TIMEOUT_MS}, max ${MAX_COMMAND_TIMEOUT_MS}). Ignored for background jobs.`,
+      ),
+      background: z.boolean().optional().describe(
+        'Run detached on the remote host and return job_id immediately (recommended for long/silent/large-output commands). Manage with job tool.',
       ),
     },
-    async ({ session_id, sessionId, command, timeout_ms }) => {
+    async ({ session_id, sessionId, command, timeout_ms, background }) => {
       const { id, session } = requireSession(session_id, sessionId);
       const sanitizedCommand = sanitizeCommand(command);
+      if (background) {
+        const interactive = detectInteractiveCommand(sanitizedCommand);
+        if (interactive) {
+          throw new McpError(
+            ErrorCode.InvalidParams,
+            `Refusing interactive command: ${interactive}. ` +
+              'Background jobs are non-interactive too. Use file tools or non-interactive flags (-y/--batch).',
+          );
+        }
+        try {
+          const meta = await launchBackgroundJob({
+            session,
+            hostId: session.getInfo().hostId,
+            sessionId: id,
+            command: sanitizedCommand,
+          });
+          return text(
+            `job_id=${meta.jobId}\nstate=started\nlog=${meta.logPath}\n` +
+              'Next: job action=status|logs|wait|kill with this job_id. The job keeps running even if the session drops.',
+          );
+        } catch (err: any) {
+          wrapToolError('exec(background)', err, 'check session with list-sessions; verify remote cwd/permissions.');
+        }
+      }
       try {
-        const { output, exitCode } = await session.execute(sanitizedCommand, {
+        const { output, exitCode, outputFile } = await session.execute(sanitizedCommand, {
           timeoutMs: timeout_ms,
         });
-        return text(formatCommandResult(output, exitCode));
+        return text(
+          await formatExecOutputForModel({
+            output,
+            exitCode,
+            outputFile,
+            label: 'exec',
+          }),
+        );
       } catch (err: any) {
         const info = session.getInfo();
         const diag =
@@ -416,14 +455,18 @@ export function createMcpServer(): McpServer {
             ? ` lastDisconnect=${info.lastDisconnectReason}`
             : '') +
           ` state=${info.state} reconnects=${info.reconnectCount} softRecovers=${info.softRecoverCount}`;
+        const continueHint = info.disposed
+          ? `session=${id} was disposed — call start-session again.`
+          : `session=${id} is still registered — next call with the same session_id auto-reconnects. ` +
+            'If the command was running, its outcome is unknown: verify remote state before retrying. ' +
+            'For long commands use background=true.';
         if (err instanceof McpError) {
           // 保留原错误码，附上 session 诊断，便于 agent 区分 soft-recover 与真 dispose
-          throw new McpError(err.code, `${err.message} | session=${id}${diag}`);
+          throw new McpError(err.code, `${err.message} | session=${id}${diag}. ${continueHint}`);
         }
         throw new McpError(
           ErrorCode.InternalError,
-          `exec failed on session '${id}': ${err?.message ?? err} |${diag}. ` +
-            'Next: list-sessions; if missing, start-session again. Prefer non-interactive commands and file tools.',
+          `exec failed on session '${id}': ${err?.message ?? err} |${diag}. ${continueHint}`,
         );
       }
     },
@@ -436,9 +479,8 @@ export function createMcpServer(): McpServer {
   server.tool(
     'read-file',
     [
-      'Read a remote text file over SFTP (Claude/OpenCode-style Read). ALWAYS prefer this over exec+cat/head.',
-      'Returns numbered lines (N: content). Use offset/limit for large files. Binary/NUL files and oversized files are rejected.',
-      'Then use edit-file for small changes, or write-file only when replacing the whole file.',
+      'Read a remote text file over SFTP; returns numbered lines (N: content). Prefer this over exec+cat/head.',
+      'Use offset/limit to page large files. Rejects binary/oversized files. Use edit-file for small changes, write-file only for full replacement.',
     ].join(' '),
     {
       session_id: z.string().optional().describe(descSessionId(true)),
@@ -465,9 +507,7 @@ export function createMcpServer(): McpServer {
   server.tool(
     'write-file',
     [
-      'Write/overwrite an entire remote file over SFTP (Claude/OpenCode-style Write).',
-      'Prefer edit-file for small changes to existing files. Prefer this over exec+cat/heredoc.',
-      'Creates parent directories by default. For local→remote of existing files/binaries/dirs, prefer upload.',
+      'Write/overwrite an entire remote text file over SFTP, creating parent dirs by default. Existing files are written in place (preserves inode/mode, safe for single-file bind mounts). Prefer edit-file for small edits; use upload for existing local/binary files or dirs.',
     ].join(' '),
     {
       session_id: z.string().optional().describe(descSessionId(true)),
@@ -496,9 +536,8 @@ export function createMcpServer(): McpServer {
   server.tool(
     'edit-file',
     [
-      'Exact string replacement in a remote file over SFTP (Claude/OpenCode-style Edit).',
-      'ALWAYS prefer this over write-file when modifying existing files. ALWAYS read-file first so old_string matches exactly (including whitespace).',
-      'Fails if old_string is missing or not unique unless replace_all=true. Preserves line endings.',
+      'Exact string replacement in a remote file over SFTP. Read-file first so old_string matches exactly incl. whitespace.',
+      'Fails if old_string is missing or not unique unless replace_all=true. Preserves line endings, inode and mode (in-place write, safe for single-file Docker bind mounts). Prefer over write-file for existing files.',
     ].join(' '),
     {
       session_id: z.string().optional().describe(descSessionId(true)),
@@ -530,8 +569,7 @@ export function createMcpServer(): McpServer {
   server.tool(
     'list-dir',
     [
-      'List a remote directory over SFTP. Directories end with \'/\'. Prefer this over exec+ls for browsing.',
-      'Use before read-file/edit-file when you need to confirm names. Results may be truncated for very large dirs.',
+      'List a remote directory over SFTP (directories end with /). Defaults to session cwd; may truncate large dirs. Prefer over exec+ls; use glob for recursive search.',
     ].join(' '),
     {
       session_id: z.string().optional().describe(descSessionId(true)),
@@ -558,8 +596,7 @@ export function createMcpServer(): McpServer {
   server.tool(
     'glob',
     [
-      'Find remote files by glob pattern (Claude/OpenCode-style Glob). Prefer this over exec+find.',
-      'Uses rg --files when available, else find (basename-only fallback). Skips .git/node_modules by default.',
+      'Find remote files by glob pattern (e.g. **/*.ts). Prefer over exec+find. Uses rg --files else find; skips .git/node_modules.',
       'Results truncated by head_limit — narrow pattern/path if truncated.',
     ].join(' '),
     {
@@ -593,9 +630,8 @@ export function createMcpServer(): McpServer {
   server.tool(
     'grep',
     [
-      'Search remote file contents with regex (Claude/OpenCode-style Grep). Prefer this over exec+rg/grep.',
-      'Uses ripgrep when available. Output lines: path:line:text. Empty matches return a clear message (not a transport error).',
-      'Use include to limit file types (e.g. "*.ts"). Truncated by head_limit.',
+      'Search remote file contents by regex (ripgrep/grep -E style); output path:line:text. Prefer over exec+rg/grep.',
+      'Use path/include/head_limit to narrow; empty matches return a message, not an error.',
     ].join(' '),
     {
       session_id: z.string().optional().describe(descSessionId(true)),
@@ -638,10 +674,8 @@ export function createMcpServer(): McpServer {
   server.tool(
     'upload',
     [
-      'Upload a local file or directory to the remote host (rsync if available, else SFTP).',
-      'Prefer this over write-file for existing local files, binaries, or whole directories.',
-      'Local path must be under home, cwd, /tmp (or extras via SSH_MCP_LOCAL_ALLOW_PREFIXES). Size limited by SSH_MCP_MAX_TRANSFER_BYTES.',
-      'Directory upload needs recursive=true (default). Symlinks are not followed/uploaded as trees.',
+      'Upload a local file/dir to remote (rsync if available, else SFTP). Prefer over write-file for existing local files, binaries, or dirs.',
+      'Local source must be under home, cwd, /tmp (extras via SSH_MCP_LOCAL_ALLOW_PREFIXES); size capped by SSH_MCP_MAX_TRANSFER_BYTES. Directories need recursive=true (default); symlinks not followed.',
     ].join(' '),
     {
       session_id: z.string().optional().describe(descSessionId(true)),
@@ -672,9 +706,8 @@ export function createMcpServer(): McpServer {
   server.tool(
     'download',
     [
-      'Download a remote file or directory to the local machine (rsync if available, else SFTP).',
-      'Pre-checks remote size before transfer; refuses oversized trees. Local destination under allowlist only.',
-      'Prefer this over exec+scp/cat for bringing remote artifacts locally. recursive=true for directories (default).',
+      'Download a remote file/dir to local (rsync if available, else SFTP), pre-checking remote size. Prefer over exec+scp/cat.',
+      'Local destination must be under home, cwd, /tmp (or allowlist prefixes); size capped by SSH_MCP_MAX_TRANSFER_BYTES. Directories need recursive=true (default).',
     ].join(' '),
     {
       session_id: z.string().optional().describe(descSessionId(true)),
@@ -702,6 +735,150 @@ export function createMcpServer(): McpServer {
     },
   );
 
+  // -----------------------------------------------------------------------
+  // Background jobs
+  // -----------------------------------------------------------------------
+
+  async function resolveJobSession(meta: JobMeta): Promise<PersistentSession> {
+    const internalId = `job:${meta.hostId}`;
+    const existing = activeSessions.get(internalId);
+    if (existing) return existing;
+    const config = await getHostConfig(meta.hostId);
+    return await getOrCreateSession(internalId, meta.hostId, config);
+  }
+
+  server.tool(
+    'job',
+    [
+      'Manage jobs from exec background=true. Detached on remote host; survives SSH drops and MCP restarts (metadata in ~/.ssh-mcp/jobs).',
+      'action: status (state/exit_code/pid), logs (tail lines), wait (block until exit/timeout_ms, default 120s; does not kill on timeout), kill (stop process group), list (saved jobs), clean (remove jobs older than older_than_days, default 7).',
+      'job_id required except list/clean. Prefer wait for <2min; for longer use status/logs polling.',
+    ].join(' '),
+    {
+      action: z
+        .enum(['status', 'logs', 'wait', 'kill', 'list', 'clean'])
+        .describe('Operation to perform on background job(s).'),
+      job_id: z.string().optional().describe('Job id returned by exec background=true. Required except list/clean.'),
+      older_than_days: z.number().int().positive().optional().describe(
+        'For action=clean: remove jobs older than this many days (default 7). Deletes local metadata and remote job dir/logs.',
+      ),
+      lines: z.number().int().positive().optional().describe(
+        'For action=logs: number of trailing log lines (default 80, max 1000).',
+      ),
+      timeout_ms: z.number().int().positive().optional().describe(
+        'For action=wait: max wait in ms (default 120000, max 600000). Returns still-running on timeout; does not kill the job.',
+      ),
+    },
+    async ({ action, job_id, lines, timeout_ms, older_than_days }) => {
+      if (action === 'clean') {
+        const days = older_than_days ?? 7;
+        const { cleaned, failed } = await cleanOldJobs(resolveJobSession, days);
+        if (cleaned.length === 0 && failed.length === 0) {
+          return text(`No saved jobs older than ${days} day(s) to clean.`);
+        }
+        const parts = [
+          `Cleaned ${cleaned.length} job(s) older than ${days} day(s)` +
+            (cleaned.length ? `: ${cleaned.join(', ')}` : '') +
+            '.',
+        ];
+        if (failed.length > 0) {
+          parts.push(
+            `Failed ${failed.length}: ` +
+              failed.map((f) => `${f.jobId} (${f.reason.slice(0, 100)})`).join('; '),
+          );
+        }
+        return text(parts.join('\n'));
+      }
+      if (action === 'list') {
+        const metas = await listJobMeta();
+        if (metas.length === 0) {
+          return text('No saved background jobs. Start one with exec background=true.');
+        }
+        const rows: string[] = [];
+        for (const meta of metas) {
+          let statusText = 'unknown';
+          try {
+            const session = await resolveJobSession(meta);
+            const st = await getJobStatus(session, meta);
+            statusText =
+              st.state === 'exited'
+                ? `exited exit_code=${st.exitCode}`
+                : st.state === 'running'
+                  ? `running pid=${st.pid ?? '?'}`
+                  : `dead pid=${st.pid ?? '?'}`;
+          } catch (err: any) {
+            statusText = `status_unavailable (${err?.message ?? err})`;
+          }
+          rows.push(
+            `job_id=${meta.jobId} host_id=${meta.hostId} state=${statusText} log=${meta.logPath} cmd=${meta.command.slice(0, 100)}`,
+          );
+        }
+        return text(rows.join('\n') + '\nNext: job action=status|logs|wait|kill with a job_id.');
+      }
+
+      if (!job_id?.trim()) {
+        throw new McpError(
+          ErrorCode.InvalidParams,
+          `job_id is required for action=${action}. Use job action=list to see saved jobs.`,
+        );
+      }
+      const meta = await readJobMeta(job_id.trim());
+      let session: PersistentSession;
+      try {
+        session = await resolveJobSession(meta);
+      } catch (err: any) {
+        throw new McpError(
+          ErrorCode.InvalidParams,
+          `Cannot reach host '${meta.hostId}' for job '${meta.jobId}': ${err?.message ?? err}. ` +
+            'Check manage-host action=list (host profile must still exist).',
+        );
+      }
+
+      try {
+        if (action === 'status') {
+          const st = await getJobStatus(session, meta);
+          return text(
+            `job_id=${meta.jobId}\nhost_id=${meta.hostId}\nstate=${st.state}` +
+              (st.exitCode !== null ? `\nexit_code=${st.exitCode}` : '') +
+              (st.pid !== null ? `\npid=${st.pid}` : '') +
+              `\nlog=${meta.logPath}`,
+          );
+        }
+        if (action === 'logs') {
+          const body = await getJobLogs(session, meta, lines ?? 80);
+          return text(
+            await formatExecOutputForModel({
+              output: body,
+              exitCode: 0,
+              label: `job-${meta.jobId}`,
+            }),
+          );
+        }
+        if (action === 'wait') {
+          const waitMs = Math.min(timeout_ms ?? 120_000, 600_000);
+          const { status: st, timedOut } = await waitJob(session, meta, waitMs);
+          if (timedOut) {
+            return text(
+              `job_id=${meta.jobId}\nstate=still_running waited_ms=${waitMs}\n` +
+                `log=${meta.logPath}\nNext: job action=wait (or logs) again with the same job_id.`,
+            );
+          }
+          const logs = await getJobLogs(session, meta, 40);
+          return text(
+            `job_id=${meta.jobId}\nstate=${st.state}` +
+              (st.exitCode !== null ? `\nexit_code=${st.exitCode}` : '') +
+              `\n--- last 40 log lines ---\n${logs}`,
+          );
+        }
+        // kill
+        const msg = await killJob(session, meta);
+        return text(`job_id=${meta.jobId}\n${msg}\nNext: job action=status or wait to confirm exit.`);
+      } catch (err: any) {
+        wrapToolError(`job(${action})`, err, 'check list-sessions and job action=list; verify host connectivity.');
+      }
+    },
+  );
+
   return server;
 }
 
@@ -716,6 +893,11 @@ export async function execSshCommand(hostId: string, command: string, sessionId 
     );
   }
   return {
-    content: [{ type: 'text', text: output }],
+    content: [
+      {
+        type: 'text',
+        text: await formatExecOutputForModel({ output, exitCode, label: 'exec' }),
+      },
+    ],
   };
 }

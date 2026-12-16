@@ -3,7 +3,16 @@ import type { ClientChannel, ConnectConfig, SFTPWrapper, Stats as SftpStats } fr
 import SSH2Module from 'ssh2';
 const { Client: SSHClient } = SSH2Module as typeof import('ssh2');
 import { mkdir, readdir, lstat, stat, rm } from 'fs/promises';
-import { existsSync } from 'fs';
+import {
+  existsSync,
+  mkdirSync,
+  openSync,
+  writeSync,
+  closeSync,
+  readFileSync,
+  writeFileSync,
+  unlinkSync,
+} from 'fs';
 import {
   posix as pathPosix,
   dirname as pathDirname,
@@ -19,6 +28,8 @@ import {
   DEFAULT_MAX_FILE_WRITE_BYTES,
   DEFAULT_MAX_LIST_DIR_ENTRIES,
   DEFAULT_MAX_OUTPUT_BYTES,
+  DEFAULT_MAX_INLINE_OUTPUT_BYTES,
+  OUTPUTS_DIR,
   DEFAULT_MAX_TRANSFER_BYTES,
   DEFAULT_READ_LINE_LIMIT,
   DEFAULT_SEARCH_HEAD_LIMIT,
@@ -90,16 +101,20 @@ export function shouldPingBeforeExec(
 const DISCONNECT_HISTORY_MAX = 8;
 
 type PendingCommand = {
-  resolve: (result: { output: string; exitCode: number }) => void;
+  resolve: (result: { output: string; exitCode: number; outputFile?: string }) => void;
   reject: (error: Error) => void;
   marker: string;
   command: string;
   startedAt: number;
   lastOutputAt: number;
-  /** 本命令的无输出停滞阈值（ms） */
+  /** 本命令的无输出停滞阈值（ms）；0 表示关闭独立 stall */
   stallMs: number;
   timer: NodeJS.Timeout | null;
   stallTimer: NodeJS.Timeout | null;
+  /** 大输出落本地日志：超过内联阈值后启用 */
+  spoolPath: string | null;
+  spoolFd: number | null;
+  totalOutputBytes: number;
 };
 
 type PingWait = {
@@ -126,6 +141,9 @@ export class PersistentSession {
   private connectionGeneration = 0;
   private readonly createdAt = Date.now();
   private lastCommand: string | null = null;
+  /** 最后一条命令的结果状态（completed/timed_out/outcome_unknown/...），便于断线后判断 */
+  private lastCommandOutcome: string | null = null;
+  private lastCommandExitCode: number | null = null;
   private lastDisconnectReason: string | null = null;
   /** 最近一次稳定性相关问题（即使已 soft-recover / 已重连也保留，便于排障） */
   private lastIssue: string | null = null;
@@ -167,6 +185,8 @@ export class PersistentSession {
       username: this.config.username ?? 'unknown',
       createdAt: this.createdAt,
       lastCommand: this.lastCommand,
+      lastCommandOutcome: this.lastCommandOutcome,
+      lastCommandExitCode: this.lastCommandExitCode,
       state: this.state,
       lastDisconnectReason: this.lastDisconnectReason,
       lastIssue: this.lastIssue,
@@ -496,10 +516,77 @@ export class PersistentSession {
     });
   }
 
+  /** 清理当前命令的本地落盘临时文件（成功完成时保留为输出日志） */
+  private cleanupCommandSpool(pending: PendingCommand, removeFile: boolean): void {
+    if (pending.spoolFd !== null) {
+      try {
+        closeSync(pending.spoolFd);
+      } catch {
+        // ignore
+      }
+      pending.spoolFd = null;
+    }
+    if (removeFile && pending.spoolPath) {
+      try {
+        unlinkSync(pending.spoolPath);
+      } catch {
+        // ignore
+      }
+      pending.spoolPath = null;
+    }
+  }
+
+  /** 命令输出超过内联阈值后，同步流式写入本地 .log，避免内存膨胀与断会话 */
+  private spoolPendingOutput(data: string): void {
+    const pending = this.pendingCommand;
+    if (!pending) return;
+    pending.totalOutputBytes += Buffer.byteLength(data, 'utf8');
+    if (!pending.spoolPath && pending.totalOutputBytes > DEFAULT_MAX_INLINE_OUTPUT_BYTES) {
+      try {
+        mkdirSync(OUTPUTS_DIR, { recursive: true, mode: 0o700 });
+        const stamp = new Date().toISOString().replace(/[:.]/g, '-');
+        const safeId = this.id.replace(/[^a-zA-Z0-9_-]/g, '_').slice(0, 24);
+        const file = pathJoin(
+          OUTPUTS_DIR,
+          `exec-${stamp}-${safeId}-${randomUUID().slice(0, 8)}.log`,
+        );
+        const fd = openSync(file, 'w', 0o600);
+        if (this.buffer) writeSync(fd, this.buffer);
+        pending.spoolPath = file;
+        pending.spoolFd = fd;
+      } catch (err) {
+        log('warn', 'Failed to create local output log; keep in-memory buffer', {
+          session: this.id,
+          reason: err instanceof Error ? err.message : String(err),
+        });
+      }
+    }
+    if (pending.spoolFd !== null) {
+      try {
+        writeSync(pending.spoolFd, data);
+      } catch {
+        // ignore 写盘失败，保留内存缓冲
+      }
+    }
+  }
+
+  private cleanCommandOutput(raw: string, marker: string): string {
+    const output = raw.replace(/\r/g, '');
+    return stripTerminalNoise(output)
+      .split('\n')
+      .filter((line) => !line.includes(marker) && !/^\s*printf\s+/.test(line))
+      .join('\n')
+      .replace(/\s+$/, '');
+  }
+
   /**
-   * 追加远端输出；超限则打断当前命令并重置连接，防止内存膨胀。
+   * 追加远端输出：大输出流式落本地日志；小输出保留内存。
+   * 不再因为输出超过上限而中断命令或重置会话。
    */
   private appendOutput(data: string): void {
+    if (this.pendingCommand) {
+      this.spoolPendingOutput(data);
+    }
     this.buffer += data;
 
     // 主动健康 ping 的完成标记（不走 pendingCommand）
@@ -518,35 +605,21 @@ export class PersistentSession {
 
     if (this.pendingCommand) {
       this.pendingCommand.lastOutputAt = Date.now();
-      // 输出到达后重置停滞计时（沿用本命令的 stallMs）
-      this.armStallTimer(this.pendingCommand.stallMs);
+      // 输出到达后重置停滞计时（沿用本命令的 stallMs；0 表示不启用 stall）
+      if (this.pendingCommand.stallMs > 0) {
+        this.armStallTimer(this.pendingCommand.stallMs);
+      }
       // 检测密码/确认等交互提示，尽快失败而不是干等 timeout
       const prompt = detectInteractivePrompt(this.buffer);
       if (prompt) {
         this.handleInteractiveStall(prompt);
         return;
       }
+      // 已落盘的输出无需在内存长期保留，只留尾部用于 marker/prompt 检测
+      if (this.pendingCommand.spoolPath && this.buffer.length > 512 * 1024) {
+        this.buffer = this.buffer.slice(-256 * 1024);
+      }
     }
-    if (this.buffer.length <= this.maxOutputBytes) {
-      return;
-    }
-
-    log('error', 'Output buffer overflow', {
-      session: this.id,
-      size: this.buffer.length,
-      max: this.maxOutputBytes,
-    });
-
-    const err = new McpError(
-      ErrorCode.InternalError,
-      `Command output exceeded ${this.maxOutputBytes} bytes. ` +
-        'Session transport will reset; prefer narrower commands (less logging).',
-    );
-
-    if (this.pendingCommand) {
-      this.rejectPending(err);
-    }
-    this.markDisconnected('output buffer overflow', err, this.conn, this.shell);
   }
 
   /** 串行执行 shell 命令，避免并发 exec 与 cwd 初始化互相踩 */
@@ -562,14 +635,14 @@ export class PersistentSession {
   async execute(
     command: string,
     options?: { timeoutMs?: number; allowInteractive?: boolean },
-  ): Promise<{ output: string; exitCode: number }> {
+  ): Promise<{ output: string; exitCode: number; outputFile?: string }> {
     return this.withShellOp(() => this.executeNow(command, options));
   }
 
   private async executeNow(
     command: string,
     options?: { timeoutMs?: number; allowInteractive?: boolean },
-  ): Promise<{ output: string; exitCode: number }> {
+  ): Promise<{ output: string; exitCode: number; outputFile?: string }> {
     await this.awaitSoftRecoverIfNeeded();
     await this.ensureConnected();
     await this.ensureShellHealthy();
@@ -614,7 +687,10 @@ export class PersistentSession {
       });
       timeoutMs = MAX_COMMAND_TIMEOUT_MS;
     }
-    const stallMs = Math.min(DEFAULT_COMMAND_IDLE_STALL_MS, timeoutMs);
+    const stallMs =
+      DEFAULT_COMMAND_IDLE_STALL_MS > 0 && DEFAULT_COMMAND_IDLE_STALL_MS < timeoutMs
+        ? DEFAULT_COMMAND_IDLE_STALL_MS
+        : 0;
 
     const token = randomUUID();
     const marker = `__MCP_DONE__${token}__`;
@@ -634,10 +710,15 @@ export class PersistentSession {
         stallMs,
         timer,
         stallTimer: null,
+        spoolPath: null,
+        spoolFd: null,
+        totalOutputBytes: 0,
         resolve,
         reject,
       };
-      this.armStallTimer(stallMs);
+      if (stallMs > 0) {
+        this.armStallTimer(stallMs);
+      }
 
       const commandWithNewline = command.endsWith('\n') ? command : command + '\n';
       shell.write(commandWithNewline, (err) => {
@@ -731,24 +812,41 @@ export class PersistentSession {
 
       const exitCode = Number.parseInt(exitMatch[1]!, 10);
       const remaining = afterMarker.slice(exitMatch[0].length);
-      const output = this.buffer.slice(0, markerIndex).replace(/\r/g, '');
+      const pending = this.pendingCommand;
+      let finalOutput: string;
+      let outputFile: string | undefined;
+      if (pending.spoolPath) {
+        const spoolPath = pending.spoolPath;
+        this.cleanupCommandSpool(pending, false);
+        try {
+          const raw = readFileSync(spoolPath, 'utf8');
+          finalOutput = this.cleanCommandOutput(raw, marker);
+          writeFileSync(spoolPath, finalOutput, { encoding: 'utf8', mode: 0o600 });
+          outputFile = spoolPath;
+        } catch {
+          // 读盘异常时退回内存缓冲
+          finalOutput = this.cleanCommandOutput(
+            this.buffer.slice(0, markerIndex).replace(/\r/g, ''),
+            marker,
+          );
+        }
+      } else {
+        finalOutput = this.cleanCommandOutput(
+          this.buffer.slice(0, markerIndex).replace(/\r/g, ''),
+          marker,
+        );
+      }
 
       this.buffer = remaining;
       this.clearPendingTimer();
       this.pendingCommand = null;
-
-      // 去掉就绪标记、常见终端控制序列、回显的 printf 完成行与尾部空白
-      let finalOutput = stripTerminalNoise(output);
-      // 若仍有回显，去掉包含本次 marker 的 printf 行
-      finalOutput = finalOutput
-        .split('\n')
-        .filter((line) => !line.includes(marker) && !/^\s*printf\s+/.test(line))
-        .join('\n')
-        .replace(/\s+$/, '');
+      this.lastCommandOutcome = `completed (exit=${exitCode})`;
+      this.lastCommandExitCode = Number.isNaN(exitCode) ? 0 : exitCode;
 
       resolve({
         output: finalOutput,
         exitCode: Number.isNaN(exitCode) ? 0 : exitCode,
+        outputFile,
       });
       this.lastHealthyAt = Date.now();
       this.resetInactivityTimer();
@@ -769,25 +867,96 @@ export class PersistentSession {
       command: command.slice(0, 120),
     });
 
+    this.lastCommandOutcome = `timed_out (${timeoutMs}ms, interrupted; remote outcome unknown)`;
+    const partial = this.pendingCommand ? this.capturePartialOutput(this.pendingCommand) : null;
+    const partialNote = partial
+      ? ` Partial output saved: ${partial.path}\n--- last partial lines ---\n${partial.tail}`
+      : '';
     const err = new McpError(
       ErrorCode.InternalError,
       `Command timed out after ${timeoutMs}ms: ${command.slice(0, 200)}. ` +
         'Shell will try soft-recover (Ctrl-C) without tearing down the SSH session when possible. ' +
         'If the command is long-running and not waiting for interactive input, retry with a larger timeout_ms ' +
-        `(max ${MAX_COMMAND_TIMEOUT_MS}ms). Prefer non-interactive flags (-y, -c, batch mode) or file tools.`,
+        `(max ${MAX_COMMAND_TIMEOUT_MS}ms), or use background=true. Prefer non-interactive flags (-y, -c, batch mode) or file tools.` +
+        partialNote,
     );
-    this.rejectPending(err);
+    this.rejectPending(err, Boolean(partial));
     this.scheduleSoftRecover(`command timeout: ${command.slice(0, 80)}`);
   }
 
-  private rejectPending(error: Error): void {
+  private rejectPending(error: Error, preserveOutput = false): void {
     if (!this.pendingCommand) {
       return;
     }
     this.clearPendingTimer();
-    const { reject } = this.pendingCommand;
+    const pending = this.pendingCommand;
+    if (pending.spoolPath || pending.spoolFd !== null) {
+      this.cleanupCommandSpool(pending, !preserveOutput);
+    }
     this.pendingCommand = null;
-    reject(error);
+    pending.reject(error);
+  }
+
+  /** 超时/中断时保存已产生的部分输出到本地日志；返回路径和末尾摘要 */
+  private capturePartialOutput(
+    pending: PendingCommand,
+  ): { path: string; tail: string } | null {
+    if (pending.spoolFd !== null) {
+      try {
+        closeSync(pending.spoolFd);
+      } catch {
+        // ignore
+      }
+      pending.spoolFd = null;
+    }
+    let raw = '';
+    const existingPath = pending.spoolPath;
+    if (existingPath) {
+      try {
+        raw = readFileSync(existingPath, 'utf8');
+      } catch {
+        raw = this.buffer;
+      }
+    } else {
+      raw = this.buffer;
+    }
+    const cleaned = this.cleanCommandOutput(raw, pending.marker);
+    if (!cleaned.trim()) {
+      if (existingPath) {
+        try {
+          unlinkSync(existingPath);
+        } catch {
+          // ignore
+        }
+        pending.spoolPath = null;
+      }
+      return null;
+    }
+    let path = existingPath;
+    if (path) {
+      try {
+        writeFileSync(path, cleaned, { encoding: 'utf8', mode: 0o600 });
+      } catch {
+        // ignore
+      }
+    } else {
+      path = this.writePartialOutputLog(cleaned);
+    }
+    const lines = cleaned.split('\n');
+    const tail = lines.slice(-40).join('\n');
+    return { path, tail: tail.length > 4000 ? tail.slice(-4000) : tail };
+  }
+
+  private writePartialOutputLog(content: string): string {
+    mkdirSync(OUTPUTS_DIR, { recursive: true, mode: 0o700 });
+    const stamp = new Date().toISOString().replace(/[:.]/g, '-');
+    const safeId = this.id.replace(/[^a-zA-Z0-9_-]/g, '_').slice(0, 24);
+    const file = pathJoin(
+      OUTPUTS_DIR,
+      `exec-interrupted-${stamp}-${safeId}-${randomUUID().slice(0, 8)}.log`,
+    );
+    writeFileSync(file, content, { encoding: 'utf8', mode: 0o600 });
+    return file;
   }
 
   private clearPendingTimer(): void {
@@ -835,15 +1004,22 @@ export class PersistentSession {
     } catch {
       // ignore
     }
+    this.lastCommandOutcome = `idle_stalled (${stallMs}ms, interrupted; remote outcome unknown)`;
+    const stallPending = this.pendingCommand;
+    const partial = stallPending ? this.capturePartialOutput(stallPending) : null;
+    const partialNote = partial
+      ? ` Partial output saved: ${partial.path}\n--- last partial lines ---\n${partial.tail}`
+      : '';
     const err = new McpError(
       ErrorCode.InternalError,
       `Command produced no output for ${stallMs}ms and appears stuck ` +
         `(often an interactive prompt). Partial output may be incomplete. ` +
         `Command: ${cmd.slice(0, 200)}. ` +
         'Shell will try soft-recover (Ctrl-C) without tearing down the SSH session when possible. ' +
-        'Use non-interactive flags, file tools, or pass a larger timeout_ms / SSH_MCP_COMMAND_IDLE_STALL_MS.',
+        'Use non-interactive flags, file tools, or pass a larger timeout_ms / SSH_MCP_COMMAND_IDLE_STALL_MS.' +
+        partialNote,
     );
-    this.rejectPending(err);
+    this.rejectPending(err, Boolean(partial));
     this.scheduleSoftRecover(`command idle stall: ${cmd.slice(0, 80)}`);
   }
 
@@ -855,14 +1031,21 @@ export class PersistentSession {
       prompt: promptLabel,
       command: cmd.slice(0, 120),
     });
+    this.lastCommandOutcome = `interactive_prompt (${promptLabel}, interrupted; remote outcome unknown)`;
+    const intPending = this.pendingCommand;
+    const partial = intPending ? this.capturePartialOutput(intPending) : null;
+    const partialNote = partial
+      ? ` Partial output saved: ${partial.path}\n--- last partial lines ---\n${partial.tail}`
+      : '';
     const err = new McpError(
       ErrorCode.InvalidParams,
       `Detected interactive prompt (${promptLabel}) while running: ${cmd.slice(0, 200)}. ` +
         'MCP exec cannot answer prompts. Shell will try soft-recover (Ctrl-C). ' +
         'Use non-interactive flags (-y, DEBIAN_FRONTEND=noninteractive), ' +
-        'file tools, or avoid editors/pagers/REPLs.',
+        'file tools, or avoid editors/pagers/REPLs.' +
+        partialNote,
     );
-    this.rejectPending(err);
+    this.rejectPending(err, Boolean(partial));
     this.scheduleSoftRecover(`interactive prompt: ${promptLabel}`);
   }
 
@@ -1020,10 +1203,8 @@ export class PersistentSession {
     });
 
     try {
+      // 只发一次 Ctrl-C，避免空格/回车误触或打断已回到提示符的 shell
       this.shell.write('\x03');
-      // 连发两次 Ctrl-C：部分程序第一次只中断内层
-      this.shell.write('\x03');
-      this.shell.write('\n');
     } catch {
       this.markDisconnected(`${reason} (interrupt write failed)`, undefined, this.conn, this.shell);
       return;
@@ -1126,12 +1307,30 @@ export class PersistentSession {
       });
     }
 
+    // 在 detachTransport 清空 buffer 前保存部分输出
+    let pendingToReject: { err: Error; preserved: boolean } | null = null;
+    if (this.pendingCommand) {
+      this.lastCommandOutcome = `outcome_unknown (disconnected: ${reason})`;
+      const partial = this.capturePartialOutput(this.pendingCommand);
+      const partialNote = partial
+        ? ` Partial output saved: ${partial.path}\n--- last partial lines ---\n${partial.tail}`
+        : '';
+      const baseError =
+        pendingError ??
+        new Error(
+          `SSH connection closed while command was running: ${reason}. ` +
+            'Command outcome is unknown; check remote state before retrying.',
+        );
+      const err = partialNote ? new Error(`${baseError.message}${partialNote}`) : baseError;
+      pendingToReject = { err, preserved: Boolean(partial) };
+    }
+
     this.state = 'disconnected';
     this.connectionGeneration += 1;
     this.detachTransport({ rejectPending: false, clearIdleTimer: false });
 
-    if (this.pendingCommand) {
-      this.rejectPending(pendingError ?? new Error(`SSH session closed: ${reason}`));
+    if (pendingToReject) {
+      this.rejectPending(pendingToReject.err, pendingToReject.preserved);
     }
 
     // 断线后仍计空闲，超时则彻底 dispose，避免僵尸泄漏
@@ -1699,9 +1898,14 @@ export class PersistentSession {
         await this.ensureRemoteDir(sftp, dir);
       }
 
-      await this.atomicWrite(sftp, absPath, content);
+      if (existed) {
+        // 已有文件就地覆盖，保留 inode/权限/owner（单文件 bind mount 友好）
+        await this.sftpWriteFile(sftp, absPath, content);
+      } else {
+        await this.atomicWrite(sftp, absPath, content);
+      }
       const action = existed ? 'updated' : 'created';
-      return `${action} path=${absPath} bytes=${byteLen}`;
+      return `${action} path=${absPath} bytes=${byteLen}${existed ? ' mode=in-place' : ''}`;
     });
   }
 
@@ -1756,8 +1960,9 @@ export class PersistentSession {
         );
       }
 
-      await this.atomicWrite(sftp, absPath, result.content);
-      return `edited path=${absPath} replacements=${result.replacements} bytes=${outBytes}`;
+      // 就地覆盖（保留 inode/权限/owner），避免单文件 bind mount 容器仍指向旧 inode
+      await this.sftpWriteFile(sftp, absPath, result.content);
+      return `edited path=${absPath} replacements=${result.replacements} bytes=${outBytes} mode=in-place`;
     });
   }
 

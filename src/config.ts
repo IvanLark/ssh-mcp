@@ -98,10 +98,26 @@ export const SHELL_SOFT_RECOVER_WAIT_MS = parsePositiveIntEnv(
   400,
 );
 
-/** 命令执行中无新输出的停滞超时：默认 90 秒（交互式卡死会更快失败） */
+/**
+ * 命令执行中无新输出的停滞超时（ms）。
+ * 默认 0 = 关闭独立 idle stall，仅由 timeout_ms 控制总时长，避免管道缓冲/长编译被误杀。
+ * 需要旧行为时显式设置 SSH_MCP_COMMAND_IDLE_STALL_MS。
+ */
 export const DEFAULT_COMMAND_IDLE_STALL_MS = parsePositiveIntEnv(
   'SSH_MCP_COMMAND_IDLE_STALL_MS',
-  90_000,
+  0,
+);
+
+/** 命令结果内联返回上限：超过则完整输出落本地日志，仅在 MCP 返回中给摘要+路径 */
+export const DEFAULT_MAX_INLINE_OUTPUT_BYTES = parsePositiveIntEnv(
+  'SSH_MCP_MAX_INLINE_OUTPUT_BYTES',
+  64 * 1024,
+);
+
+/** 行数超过该值也视为大输出并落盘 */
+export const DEFAULT_MAX_INLINE_OUTPUT_LINES = parsePositiveIntEnv(
+  'SSH_MCP_MAX_INLINE_OUTPUT_LINES',
+  2000,
 );
 
 /** 文件工具：单次可读文件体积上限（默认 5MB） */
@@ -140,6 +156,10 @@ export const HOSTS_FILE = resolvePath(HOSTS_DIR, 'hosts.json');
 export const KNOWN_HOSTS_FILE = resolvePath(HOSTS_DIR, 'known_hosts.json');
 /** 给 rsync/ssh 子进程用的 OpenSSH 格式 known_hosts */
 export const OPENSSH_KNOWN_HOSTS_FILE = resolvePath(HOSTS_DIR, 'ssh_known_hosts');
+/** 大输出落盘目录（本机 .log 文件） */
+export const OUTPUTS_DIR = resolvePath(HOSTS_DIR, 'outputs');
+/** 后台任务元数据目录（本机 JSON，跨 MCP 重启保留） */
+export const JOBS_DIR = resolvePath(HOSTS_DIR, 'jobs');
 
 /**
  * 主机密钥策略：
