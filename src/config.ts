@@ -156,10 +156,34 @@ export const HOSTS_FILE = resolvePath(HOSTS_DIR, 'hosts.json');
 export const KNOWN_HOSTS_FILE = resolvePath(HOSTS_DIR, 'known_hosts.json');
 /** 给 rsync/ssh 子进程用的 OpenSSH 格式 known_hosts */
 export const OPENSSH_KNOWN_HOSTS_FILE = resolvePath(HOSTS_DIR, 'ssh_known_hosts');
-/** 大输出落盘目录（本机 .log 文件） */
-export const OUTPUTS_DIR = resolvePath(HOSTS_DIR, 'outputs');
+/** 大输出落盘目录（本机 .log 文件）；支持环境变量覆盖，便于测试隔离 */
+export const OUTPUTS_DIR = process.env.SSH_MCP_OUTPUTS_DIR
+  ? resolvePath(process.env.SSH_MCP_OUTPUTS_DIR)
+  : resolvePath(HOSTS_DIR, 'outputs');
 /** 后台任务元数据目录（本机 JSON，跨 MCP 重启保留） */
-export const JOBS_DIR = resolvePath(HOSTS_DIR, 'jobs');
+export const JOBS_DIR = process.env.SSH_MCP_JOBS_DIR
+  ? resolvePath(process.env.SSH_MCP_JOBS_DIR)
+  : resolvePath(HOSTS_DIR, 'jobs');
+
+/** 本地输出日志保留策略：默认 7 天 / 100 个文件 / 200MB */
+export const DEFAULT_OUTPUT_RETENTION_DAYS = parsePositiveIntEnv(
+  'SSH_MCP_OUTPUT_RETENTION_DAYS',
+  7,
+);
+export const DEFAULT_OUTPUT_MAX_FILES = parsePositiveIntEnv(
+  'SSH_MCP_OUTPUT_MAX_FILES',
+  100,
+);
+export const DEFAULT_OUTPUT_MAX_BYTES = parsePositiveIntEnv(
+  'SSH_MCP_OUTPUT_MAX_BYTES',
+  200 * 1024 * 1024,
+);
+
+/** 内部 job 查询 session 的空闲 TTL：默认 10 分钟（独立于用户 session） */
+export const JOB_SESSION_TTL_MS = parsePositiveIntEnv(
+  'SSH_MCP_JOB_SESSION_TTL_MS',
+  10 * 60 * 1000,
+);
 
 /**
  * 主机密钥策略：

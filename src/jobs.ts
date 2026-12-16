@@ -175,13 +175,19 @@ export async function getJobLogs(
   session: PersistentSession,
   meta: JobMeta,
   lines: number,
-): Promise<string> {
+): Promise<{
+  output: string;
+  exitCode: number;
+  outputFile?: string;
+  outputBytes?: number;
+  outputLines?: number;
+}> {
   const dir = remoteDirExpr(meta.jobId);
   const limit = Math.max(1, Math.min(lines, 1000));
-  const { output, exitCode } = await session.execute(
+  const result = await session.execute(
     `if [ -f "${dir}/output.log" ]; then tail -n ${limit} -- "${dir}/output.log"; else echo "(no log file yet)"; fi`,
   );
-  return exitCode === 0 ? output : `[exit_code=${exitCode}]\n${output}`;
+  return result;
 }
 
 export async function killJob(

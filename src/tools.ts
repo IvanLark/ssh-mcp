@@ -4,6 +4,7 @@ import { z } from 'zod';
 import { randomUUID } from 'crypto';
 import {
   DEFAULT_COMMAND_TIMEOUT_MS,
+  JOB_SESSION_TTL_MS,
   DEFAULT_READ_LINE_LIMIT,
   DEFAULT_SEARCH_HEAD_LIMIT,
   MAX_COMMAND_TIMEOUT_MS,
@@ -11,7 +12,7 @@ import {
 } from './config.js';
 import { sanitizeCommand, detectInteractiveCommand } from './command.js';
 import { resolveSessionId } from './util.js';
-import { formatExecOutputForModel } from './output.js';
+import { formatExecOutputForModel, readTextTail } from './output.js';
 import {
   cleanOldJobs,
   getJobLogs,
@@ -436,14 +437,16 @@ export function createMcpServer(): McpServer {
         }
       }
       try {
-        const { output, exitCode, outputFile } = await session.execute(sanitizedCommand, {
+        const result = await session.execute(sanitizedCommand, {
           timeoutMs: timeout_ms,
         });
         return text(
           await formatExecOutputForModel({
-            output,
-            exitCode,
-            outputFile,
+            output: result.output,
+            exitCode: result.exitCode,
+            outputFile: result.outputFile,
+            outputBytes: result.outputBytes,
+            outputLines: result.outputLines,
             label: 'exec',
           }),
         );
@@ -744,7 +747,7 @@ export function createMcpServer(): McpServer {
     const existing = activeSessions.get(internalId);
     if (existing) return existing;
     const config = await getHostConfig(meta.hostId);
-    return await getOrCreateSession(internalId, meta.hostId, config);
+    return await getOrCreateSession(internalId, meta.hostId, config, false, JOB_SESSION_TTL_MS);
   }
 
   server.tool(
@@ -845,11 +848,14 @@ export function createMcpServer(): McpServer {
           );
         }
         if (action === 'logs') {
-          const body = await getJobLogs(session, meta, lines ?? 80);
+          const logResult = await getJobLogs(session, meta, lines ?? 80);
           return text(
             await formatExecOutputForModel({
-              output: body,
-              exitCode: 0,
+              output: logResult.output,
+              exitCode: logResult.exitCode,
+              outputFile: logResult.outputFile,
+              outputBytes: logResult.outputBytes,
+              outputLines: logResult.outputLines,
               label: `job-${meta.jobId}`,
             }),
           );
@@ -863,7 +869,10 @@ export function createMcpServer(): McpServer {
                 `log=${meta.logPath}\nNext: job action=wait (or logs) again with the same job_id.`,
             );
           }
-          const logs = await getJobLogs(session, meta, 40);
+          const logResult = await getJobLogs(session, meta, 40);
+          const logs = logResult.outputFile
+            ? await readTextTail(logResult.outputFile, 40)
+            : logResult.output;
           return text(
             `job_id=${meta.jobId}\nstate=${st.state}` +
               (st.exitCode !== null ? `\nexit_code=${st.exitCode}` : '') +
@@ -885,7 +894,8 @@ export function createMcpServer(): McpServer {
 export async function execSshCommand(hostId: string, command: string, sessionId = 'legacy') {
   const config = await getHostConfig(hostId);
   const session = await getOrCreateSession(sessionId, hostId, config);
-  const { output, exitCode } = await session.execute(command);
+  const result = await session.execute(command);
+  const { output, exitCode } = result;
   if (exitCode !== 0) {
     throw new McpError(
       ErrorCode.InternalError,
@@ -896,7 +906,14 @@ export async function execSshCommand(hostId: string, command: string, sessionId 
     content: [
       {
         type: 'text',
-        text: await formatExecOutputForModel({ output, exitCode, label: 'exec' }),
+        text: await formatExecOutputForModel({
+          output: result.output,
+          exitCode: result.exitCode,
+          outputFile: result.outputFile,
+          outputBytes: result.outputBytes,
+          outputLines: result.outputLines,
+          label: 'exec',
+        }),
       },
     ],
   };

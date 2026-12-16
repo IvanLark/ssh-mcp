@@ -1,5 +1,8 @@
 import { afterEach, describe, expect, it } from 'vitest';
-import { readFile, rm } from 'fs/promises';
+import { readFile, rm, utimes, writeFile, stat } from 'fs/promises';
+import { join } from 'path';
+import { OUTPUTS_DIR } from '../src/config.js';
+import { ensureOutputsDir, pruneOutputLogs, readTextTail } from '../src/output.js';
 import { formatExecOutputForModel } from '../src/output.js';
 import { detectInteractivePrompt } from '../src/index.js';
 
@@ -30,6 +33,27 @@ describe('formatExecOutputForModel', () => {
     expect(result).toContain('lines omitted');
     const stored = await readFile(logPath, 'utf8');
     expect(stored).toBe(output);
+  });
+});
+
+describe('local output log retention', () => {
+  it('prunes old logs while keeping recent ones', async () => {
+    await ensureOutputsDir();
+    const oldFile = join(OUTPUTS_DIR, 'old-test.log');
+    const newFile = join(OUTPUTS_DIR, 'new-test.log');
+    await writeFile(oldFile, 'old');
+    await writeFile(newFile, 'a\nb\nc\n');
+    const oldTime = new Date(Date.now() - 10 * 24 * 60 * 60 * 1000);
+    await utimes(oldFile, oldTime, oldTime);
+    try {
+      await pruneOutputLogs();
+      await expect(stat(oldFile)).rejects.toThrow();
+      expect((await stat(newFile)).size).toBeGreaterThan(0);
+      expect(await readTextTail(newFile, 2)).toBe('b\nc');
+    } finally {
+      await rm(oldFile, { force: true });
+      await rm(newFile, { force: true });
+    }
   });
 });
 

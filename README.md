@@ -373,7 +373,7 @@ Tool: **`exec`**
 - **Default timeout 2 minutes** (Claude/OpenCode default); per-call `timeout_ms` up to **10 minutes** max. Timeout error text notes: only raise timeout if the job is long and **not** waiting for interactive input.
 - **Background jobs:** set `background: true` for long/silent/large-log commands (builds, deploys, tail-buffered pipes). Returns `job_id` immediately; manage with the `job` tool (`action=status|logs|wait|kill|list`).
 - **Idle stall:** disabled by default (only `timeout_ms` decides foreground lifetime). Set `SSH_MCP_COMMAND_IDLE_STALL_MS` to re-enable early abort on silent commands. Interactive password/yes-no prompts at end of output still abort quickly.
-- **Large output:** over `SSH_MCP_MAX_INLINE_OUTPUT_BYTES` (64KB) or `SSH_MCP_MAX_INLINE_OUTPUT_LINES` (2000), full output is saved locally under `~/.ssh-mcp/outputs/` and the result shows a summary + path + head/tail lines.
+- **Large output:** over `SSH_MCP_MAX_INLINE_OUTPUT_BYTES` (64KB) or `SSH_MCP_MAX_INLINE_OUTPUT_LINES` (2000), full output is saved locally under `~/.ssh-mcp/outputs/` and the result shows a summary + path + bounded head/tail preview. Cleanup is streaming (never loads the whole file) and old logs are pruned automatically.
 
 Example output (success):
 
@@ -591,6 +591,10 @@ On connect, the server verifies the remote host key (via `ssh2` `hostVerifier`) 
 | `SSH_MCP_COMMAND_IDLE_STALL_MS` | `0` (disabled) | Optional early abort if no new output for this long |
 | `SSH_MCP_MAX_INLINE_OUTPUT_BYTES` | `65536` (64KB) | Larger exec output spills to local `.log` |
 | `SSH_MCP_MAX_INLINE_OUTPUT_LINES` | `2000` | More lines than this also spills to local `.log` |
+| `SSH_MCP_OUTPUT_RETENTION_DAYS` | `7` | Prune local output `.log` older than this many days |
+| `SSH_MCP_OUTPUT_MAX_FILES` | `100` | Max local output `.log` files kept |
+| `SSH_MCP_OUTPUT_MAX_BYTES` | `209715200` (200MB) | Max total size of kept local output logs |
+| `SSH_MCP_JOB_SESSION_TTL_MS` | `600000` (10m) | Idle TTL for internal job query sessions |
 | `SSH_MCP_KEEPALIVE_INTERVAL_MS` | `15000` (15s) | SSH keepalive interval |
 | `SSH_MCP_KEEPALIVE_COUNT_MAX` | `3` | Failed keepalives before drop |
 | `SSH_MCP_MAX_OUTPUT_BYTES` | `8388608` (8MB) | Legacy memory cap (overflow now spills instead of disconnecting) |

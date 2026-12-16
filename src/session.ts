@@ -2,7 +2,7 @@ import { McpError, ErrorCode } from '@modelcontextprotocol/sdk/types.js';
 import type { ClientChannel, ConnectConfig, SFTPWrapper, Stats as SftpStats } from 'ssh2';
 import SSH2Module from 'ssh2';
 const { Client: SSHClient } = SSH2Module as typeof import('ssh2');
-import { mkdir, readdir, lstat, stat, rm } from 'fs/promises';
+import { mkdir, readdir, lstat, stat, rm, rename as renameAsync } from 'fs/promises';
 import {
   existsSync,
   mkdirSync,
@@ -12,6 +12,8 @@ import {
   readFileSync,
   writeFileSync,
   unlinkSync,
+  createReadStream,
+  createWriteStream,
 } from 'fs';
 import {
   posix as pathPosix,
@@ -20,6 +22,7 @@ import {
   join as pathJoin,
 } from 'path';
 import { randomUUID } from 'crypto';
+import { StringDecoder } from 'string_decoder';
 
 import {
   DEFAULT_COMMAND_IDLE_STALL_MS,
@@ -60,6 +63,7 @@ import { assertLocalPathAllowed, measureLocalTree, pathExists } from './local-pa
 import { formatBytes, hasBinary, runProcess, stripTerminalNoise } from './util.js';
 import { readHosts } from './hosts.js';
 import { rsyncStrictHostKeyArgs } from './known-hosts.js';
+import { pruneOutputLogs } from './output.js';
 
 export const activeSessions = new Map<string, PersistentSession>();
 
@@ -101,7 +105,14 @@ export function shouldPingBeforeExec(
 const DISCONNECT_HISTORY_MAX = 8;
 
 type PendingCommand = {
-  resolve: (result: { output: string; exitCode: number; outputFile?: string }) => void;
+  resolve: (result: {
+    output: string;
+    exitCode: number;
+    outputFile?: string;
+    spilled?: boolean;
+    outputBytes?: number;
+    outputLines?: number;
+  }) => void;
   reject: (error: Error) => void;
   marker: string;
   command: string;
@@ -554,6 +565,7 @@ export class PersistentSession {
         if (this.buffer) writeSync(fd, this.buffer);
         pending.spoolPath = file;
         pending.spoolFd = fd;
+        void pruneOutputLogs();
       } catch (err) {
         log('warn', 'Failed to create local output log; keep in-memory buffer', {
           session: this.id,
@@ -635,14 +647,28 @@ export class PersistentSession {
   async execute(
     command: string,
     options?: { timeoutMs?: number; allowInteractive?: boolean },
-  ): Promise<{ output: string; exitCode: number; outputFile?: string }> {
+  ): Promise<{
+    output: string;
+    exitCode: number;
+    outputFile?: string;
+    spilled?: boolean;
+    outputBytes?: number;
+    outputLines?: number;
+  }> {
     return this.withShellOp(() => this.executeNow(command, options));
   }
 
   private async executeNow(
     command: string,
     options?: { timeoutMs?: number; allowInteractive?: boolean },
-  ): Promise<{ output: string; exitCode: number; outputFile?: string }> {
+  ): Promise<{
+    output: string;
+    exitCode: number;
+    outputFile?: string;
+    spilled?: boolean;
+    outputBytes?: number;
+    outputLines?: number;
+  }> {
     await this.awaitSoftRecoverIfNeeded();
     await this.ensureConnected();
     await this.ensureShellHealthy();
@@ -811,46 +837,177 @@ export class PersistentSession {
       }
 
       const exitCode = Number.parseInt(exitMatch[1]!, 10);
+      const safeExitCode = Number.isNaN(exitCode) ? 0 : exitCode;
       const remaining = afterMarker.slice(exitMatch[0].length);
+      const rawBufferBeforeMarker = this.buffer;
       const pending = this.pendingCommand;
-      let finalOutput: string;
-      let outputFile: string | undefined;
-      if (pending.spoolPath) {
-        const spoolPath = pending.spoolPath;
-        this.cleanupCommandSpool(pending, false);
-        try {
-          const raw = readFileSync(spoolPath, 'utf8');
-          finalOutput = this.cleanCommandOutput(raw, marker);
-          writeFileSync(spoolPath, finalOutput, { encoding: 'utf8', mode: 0o600 });
-          outputFile = spoolPath;
-        } catch {
-          // 读盘异常时退回内存缓冲
-          finalOutput = this.cleanCommandOutput(
-            this.buffer.slice(0, markerIndex).replace(/\r/g, ''),
-            marker,
-          );
-        }
-      } else {
-        finalOutput = this.cleanCommandOutput(
-          this.buffer.slice(0, markerIndex).replace(/\r/g, ''),
-          marker,
-        );
-      }
-
       this.buffer = remaining;
       this.clearPendingTimer();
       this.pendingCommand = null;
       this.lastCommandOutcome = `completed (exit=${exitCode})`;
-      this.lastCommandExitCode = Number.isNaN(exitCode) ? 0 : exitCode;
+      this.lastCommandExitCode = safeExitCode;
 
+      if (pending.spoolPath) {
+        const spoolPath = pending.spoolPath;
+        this.cleanupCommandSpool(pending, false);
+        // 大输出：异步流式清理，不整文件读入内存；完成后 resolve
+        void this.finalizeSpilledOutput(spoolPath, marker)
+          .then((meta) => {
+            resolve({
+              output: '',
+              exitCode: safeExitCode,
+              outputFile: spoolPath,
+              spilled: true,
+              outputBytes: meta.bytes,
+              outputLines: meta.lines,
+            });
+          })
+          .catch((err) => {
+            log('warn', 'Streaming output cleanup failed; keeping raw log', {
+              session: this.id,
+              reason: err instanceof Error ? err.message : String(err),
+            });
+            resolve({
+              output: '',
+              exitCode: safeExitCode,
+              outputFile: spoolPath,
+              spilled: true,
+            });
+          })
+          .finally(() => {
+            this.lastHealthyAt = Date.now();
+            this.resetInactivityTimer();
+          });
+        return;
+      }
+
+      const finalOutput = this.cleanCommandOutput(
+        rawBufferBeforeMarker.slice(0, markerIndex).replace(/\r/g, ''),
+        marker,
+      );
       resolve({
         output: finalOutput,
-        exitCode: Number.isNaN(exitCode) ? 0 : exitCode,
-        outputFile,
+        exitCode: safeExitCode,
       });
       this.lastHealthyAt = Date.now();
       this.resetInactivityTimer();
       return;
+    }
+  }
+
+  /**
+   * 流式清理大输出日志：逐行去终端噪声/标记行，限制空行，写临时文件后 rename。
+   * 不把整文件读入内存；返回清理后的字节数和行数。
+   */
+  private async finalizeSpilledOutput(
+    rawPath: string,
+    marker: string,
+  ): Promise<{ bytes: number; lines: number }> {
+    const tmpPath = `${rawPath}.clean-tmp-${randomUUID().slice(0, 8)}`;
+    const rs = createReadStream(rawPath, { encoding: 'utf8', highWaterMark: 64 * 1024 });
+    const ws = createWriteStream(tmpPath, { mode: 0o600 });
+    const decoder = new StringDecoder('utf8');
+    let carry = '';
+    let started = false;
+    let pendingBlank = 0;
+    let pendingChunk = '';
+    let totalBytes = 0;
+    let totalLines = 0;
+
+    const writePending = async () => {
+      if (!pendingChunk) return;
+      const chunk = pendingChunk;
+      pendingChunk = '';
+      totalBytes += Buffer.byteLength(chunk, 'utf8');
+      if (!ws.write(chunk)) {
+        await new Promise<void>((resolve, reject) => {
+          const onDrain = () => {
+            cleanup();
+            resolve();
+          };
+          const onError = (err: Error) => {
+            cleanup();
+            reject(err);
+          };
+          const cleanup = () => {
+            ws.off('drain', onDrain);
+            ws.off('error', onError);
+          };
+          ws.once('drain', onDrain);
+          ws.once('error', onError);
+        });
+      }
+    };
+
+    const handleLine = async (rawLine: string) => {
+      const line = rawLine
+        .replace(/\r/g, '')
+        .replace(/\u001b\[[0-9;?]*[ -/]*[@-~]/g, '')
+        .replace(/\u001b\][^\u0007]*(?:\u0007|\u001b\\)/g, '')
+        .replace(/^\s*>\s*$/, '');
+      if (line.includes(marker) || /^\s*printf\s+/.test(line)) return;
+      if (!started) {
+        if (line === '') return;
+        started = true;
+        pendingChunk += line;
+        totalLines += 1;
+        return;
+      }
+      if (line === '') {
+        if (pendingBlank < 1) pendingBlank += 1;
+        return;
+      }
+      pendingChunk += '\n';
+      if (pendingBlank > 0) {
+        pendingChunk += '\n';
+        totalLines += 1;
+        pendingBlank = 0;
+      }
+      pendingChunk += line;
+      totalLines += 1;
+      if (pendingChunk.length >= 64 * 1024) {
+        await writePending();
+      }
+    };
+
+    try {
+      for await (const chunk of rs) {
+        const text = carry + (typeof chunk === 'string' ? chunk : decoder.write(chunk as Buffer));
+        const lines = text.split('\n');
+        carry = lines.pop() ?? '';
+        for (const line of lines) {
+          await handleLine(line);
+        }
+      }
+      if (carry) await handleLine(carry);
+      await writePending();
+      await new Promise<void>((resolve, reject) => {
+        const onError = (err: Error) => reject(err);
+        ws.once('error', onError);
+        ws.end(() => {
+          ws.off('error', onError);
+          resolve();
+        });
+      });
+      await renameAsync(tmpPath, rawPath);
+      return { bytes: totalBytes, lines: totalLines };
+    } catch (err) {
+      try {
+        ws.destroy();
+      } catch {
+        // ignore
+      }
+      try {
+        rs.destroy();
+      } catch {
+        // ignore
+      }
+      try {
+        unlinkSync(tmpPath);
+      } catch {
+        // ignore
+      }
+      throw err;
     }
   }
 
@@ -956,6 +1113,7 @@ export class PersistentSession {
       `exec-interrupted-${stamp}-${safeId}-${randomUUID().slice(0, 8)}.log`,
     );
     writeFileSync(file, content, { encoding: 'utf8', mode: 0o600 });
+    void pruneOutputLogs();
     return file;
   }
 
@@ -2423,6 +2581,7 @@ export async function getOrCreateSession(
   hostId: string,
   config: ConnectConfig,
   forceNew = false,
+  idleTtlMs = DEFAULT_SESSION_TTL_MS,
 ): Promise<PersistentSession> {
   let session = activeSessions.get(id);
   if (session && forceNew) {
@@ -2436,7 +2595,7 @@ export async function getOrCreateSession(
       id,
       hostId,
       config,
-      DEFAULT_SESSION_TTL_MS,
+      idleTtlMs,
       DEFAULT_COMMAND_TIMEOUT_MS,
       DEFAULT_MAX_OUTPUT_BYTES,
       DEFAULT_MAX_FILE_READ_BYTES,

@@ -25,6 +25,7 @@ import {
   type JobMeta,
 } from '../src/jobs.js';
 import { JOBS_DIR } from '../src/config.js';
+import { formatExecOutputForModel } from '../src/output.js';
 
 type FakeServer = {
   port: number;
@@ -134,12 +135,27 @@ describe('local fake ssh session', () => {
     try {
       const res = await session.execute('seq 1 100000');
       expect(res.exitCode).toBe(0);
+      expect(res.spilled).toBe(true);
+      expect(res.output).toBe('');
       expect(res.outputFile).toBeTruthy();
       cleanupFiles.push(res.outputFile!);
       const st = await stat(res.outputFile!);
       expect(st.size).toBeGreaterThan(500_000);
-      expect(res.output.startsWith('1\n2\n')).toBe(true);
-      expect(res.output.trimEnd().endsWith('100000')).toBe(true);
+      const stored = readFileSync(res.outputFile!, 'utf8');
+      expect(stored.startsWith('1\n2\n')).toBe(true);
+      expect(stored.trimEnd().endsWith('100000')).toBe(true);
+      expect(res.outputLines).toBe(100000);
+      const preview = await formatExecOutputForModel({
+        output: res.output,
+        exitCode: res.exitCode,
+        outputFile: res.outputFile,
+        outputBytes: res.outputBytes,
+        outputLines: res.outputLines,
+      });
+      expect(preview).toContain('Full log:');
+      expect(preview).toContain('\n1\n2\n');
+      expect(preview).toContain('100000');
+      expect(preview).toContain('lines omitted');
       expect(session.getInfo().state).toBe('connected');
       expect(session.getInfo().lastCommandOutcome).toBe('completed (exit=0)');
 
@@ -182,8 +198,8 @@ describe('local fake ssh session', () => {
         expect(status.state).toBe('exited');
         expect(status.exitCode).toBe(7);
         const logs = await getJobLogs(second, meta, 20);
-        expect(logs).toContain('bg-start');
-        expect(logs).toContain('bg-end');
+        expect(logs.output).toContain('bg-start');
+        expect(logs.output).toContain('bg-end');
       } finally {
         second.dispose('test cleanup');
       }
