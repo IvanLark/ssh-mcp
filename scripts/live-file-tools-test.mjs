@@ -17,7 +17,11 @@ import { resolve, join } from 'path';
 
 process.env.SSH_MCP_DISABLE_MAIN = '1';
 
-const HOST_ID = process.env.SSH_MCP_TEST_HOST_ID || '<host id>';
+const HOST_ID = process.env.SSH_MCP_TEST_HOST_ID;
+if (!HOST_ID) {
+  console.error('请先设置环境变量 SSH_MCP_TEST_HOST_ID 为 ~/.ssh-mcp/hosts.json 中的 host id');
+  process.exit(1);
+}
 const TMP_ROOT = `/tmp/ssh-mcp-test-${randomUUID().slice(0, 8)}`;
 
 function assert(cond, msg) {

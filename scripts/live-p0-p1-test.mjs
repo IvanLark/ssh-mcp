@@ -1,6 +1,6 @@
 #!/usr/bin/env node
 /**
- * P0/P1 实机冒烟（默认：<host id>）
+ * P0/P1 实机冒烟（需先设置 SSH_MCP_TEST_HOST_ID）
  *
  * 安全约束：
  * - 只连 hosts.json 里已配置的 host
@@ -9,7 +9,6 @@
  * - 结束必做 cleanup；路径前缀不对则拒绝 rm
  *
  * 用法：
- *   node scripts/live-p0-p1-test.mjs
  *   SSH_MCP_TEST_HOST_ID='<host id>' node scripts/live-p0-p1-test.mjs
  */
 import { randomUUID } from 'crypto';
@@ -22,7 +21,11 @@ process.env.SSH_MCP_DISABLE_MAIN = '1';
 process.env.SSH_MCP_COMMAND_IDLE_STALL_MS = process.env.SSH_MCP_COMMAND_IDLE_STALL_MS || '8000';
 process.env.SSH_MCP_HOST_KEY_POLICY = process.env.SSH_MCP_HOST_KEY_POLICY || 'accept-new';
 
-const HOST_ID = process.env.SSH_MCP_TEST_HOST_ID || '<host id>';
+const HOST_ID = process.env.SSH_MCP_TEST_HOST_ID;
+if (!HOST_ID) {
+  console.error('请先设置环境变量 SSH_MCP_TEST_HOST_ID 为 ~/.ssh-mcp/hosts.json 中的 host id');
+  process.exit(1);
+}
 const REMOTE_TMP = `/tmp/ssh-mcp-test-${randomUUID().slice(0, 8)}`;
 
 function assert(cond, msg) {
