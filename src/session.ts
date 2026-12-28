@@ -56,6 +56,7 @@ import {
   detectInteractiveCommand,
   detectInteractivePrompt,
   buildShellNonInteractiveInit,
+  buildTrackedCommand,
 } from './command.js';
 import { applyExactEdit, formatReadOutput } from './file-edit.js';
 import { joinRemotePath, normalizeRemotePath } from './remote-path.js';
@@ -103,6 +104,49 @@ export function shouldPingBeforeExec(
 }
 
 const DISCONNECT_HISTORY_MAX = 8;
+
+/** rsync 传输结果：ok / 跳过（不可用或认证不支持）/ 失败（保留真实原因） */
+export type RsyncAttemptResult =
+  | { ok: true }
+  | { ok: false; skipped: boolean; reason: string };
+
+/** 构造 rsync upload 参数；通过 --rsync-path 先创建远端父目录，不依赖 SFTP */
+export function buildRsyncUploadArgs(options: {
+  sshCmd: string;
+  localPath: string;
+  remotePath: string;
+  dest: string;
+  isDir: boolean;
+}): string[] {
+  const src = options.isDir
+    ? (options.localPath.endsWith('/') ? options.localPath : options.localPath + '/')
+    : options.localPath;
+  const parent = pathPosix.dirname(options.remotePath);
+  const rsyncPath =
+    parent && parent !== '.' && parent !== '/'
+      ? `mkdir -p -- ${shellSingleQuote(parent)} && rsync`
+      : 'rsync';
+  const args = ['-az', '--timeout=60'];
+  if (rsyncPath !== 'rsync') {
+    args.push('--rsync-path', rsyncPath);
+  }
+  args.push('-e', options.sshCmd, src, options.dest);
+  return args;
+}
+
+export function buildTransferTooLargeMessage(actualBytes: number, maxBytes: number): string {
+  return (
+    `Transfer too large (${formatBytes(actualBytes)}). Max is ${formatBytes(maxBytes)} ` +
+    `(SSH_MCP_MAX_TRANSFER_BYTES=${maxBytes}). Raise SSH_MCP_MAX_TRANSFER_BYTES (bytes) ` +
+    'in the MCP server environment and restart, or split the transfer into smaller parts.'
+  );
+}
+
+function summarizeProcessError(stderr: string, stdout: string): string {
+  const text = (stderr.trim() || stdout.trim()).replace(/\s+/g, ' ').trim();
+  if (!text) return '';
+  return text.length > 600 ? text.slice(-600) : text;
+}
 
 type PendingCommand = {
   resolve: (result: {
@@ -720,6 +764,7 @@ export class PersistentSession {
 
     const token = randomUUID();
     const marker = `__MCP_DONE__${token}__`;
+    const rcVar = `__mcp_rc_${token.replace(/-/g, '').slice(0, 12)}`;
     const shell = this.shell;
 
     return new Promise((resolve, reject) => {
@@ -746,8 +791,9 @@ export class PersistentSession {
         this.armStallTimer(stallMs);
       }
 
-      const commandWithNewline = command.endsWith('\n') ? command : command + '\n';
-      shell.write(commandWithNewline, (err) => {
+      // 命令与完成标记必须一次性写入同一个复合语句，避免留在 PTY 输入队列被命令吞掉
+      const trackedCommand = buildTrackedCommand(command, marker, rcVar);
+      shell.write(trackedCommand, (err) => {
         if (err) {
           this.rejectPending(err);
           return;
@@ -756,12 +802,6 @@ export class PersistentSession {
           this.rejectPending(new Error('SSH shell changed while writing command'));
           return;
         }
-        // printf 格式串内 \n 为输出换行；末尾真实换行提交 shell 命令
-        shell.write(`printf '${marker}%d\n' $?\n`, (printfErr) => {
-          if (printfErr) {
-            this.rejectPending(printfErr);
-          }
-        });
       });
     });
   }
@@ -1595,7 +1635,11 @@ export class PersistentSession {
           return;
         }
         if (err) {
-          reject(err);
+          const raw = err instanceof Error ? err.message : String(err);
+          const hint = /subsystem/i.test(raw)
+            ? ' (remote sshd likely does not enable "Subsystem sftp" in sshd_config; enable it for file tools/download, while upload can still use key/agent rsync)'
+            : '';
+          reject(new Error(`SFTP unavailable: ${raw}${hint}`));
           return;
         }
         this.sftp = sftp;
@@ -1772,26 +1816,47 @@ export class PersistentSession {
       throw new McpError(ErrorCode.InvalidParams, 'path is required');
     }
 
-    // ~ 展开：用 SFTP realpath 更准
+    // ~ 展开：用 SFTP realpath 更准；远端没有 SFTP subsystem 时回退到 shell 的 $HOME
     if (raw === '~' || raw.startsWith('~/') || raw.startsWith('~')) {
-      const sftp = await this.ensureSftp();
-      // OpenSSH 扩展优先；否则 realpath 对 ~ 可能无效，手动拼 home
+      let home: string | null = null;
       try {
-        if (typeof (sftp as any).ext_openssh_expandPath === 'function') {
-          const expanded = await new Promise<string>((resolve, reject) => {
-            (sftp as any).ext_openssh_expandPath(raw, (err: Error | undefined, abs: string) => {
-              if (err) reject(err);
-              else resolve(abs);
+        const sftp = await this.ensureSftp();
+        // OpenSSH 扩展优先；否则 realpath 对 ~ 可能无效，手动拼 home
+        try {
+          if (typeof (sftp as any).ext_openssh_expandPath === 'function') {
+            const expanded = await new Promise<string>((resolve, reject) => {
+              (sftp as any).ext_openssh_expandPath(raw, (err: Error | undefined, abs: string) => {
+                if (err) reject(err);
+                else resolve(abs);
+              });
             });
-          });
-          return normalizeRemotePath(expanded);
+            if (raw === '~') return normalizeRemotePath(expanded);
+            if (raw.startsWith('~/')) return joinRemotePath(expanded, raw.slice(2));
+          }
+        } catch {
+          // fall through to sftp realpath
         }
+        home = await this.sftpRealpath(sftp, '.');
       } catch {
-        // fall through
+        // SFTP 不可用（例如 sshd 未启用 subsystem）；尝试 shell
+        try {
+          const { output, exitCode } = await this.execute('printf "%s\\n" "$HOME"', {
+            timeoutMs: 10_000,
+          });
+          if (exitCode === 0) {
+            const line = output.trim().split('\n').filter(Boolean).pop();
+            if (line && line.startsWith('/')) {
+              home = line;
+            }
+          }
+        } catch {
+          // ignore，下面统一报错
+        }
       }
-      const home = await this.sftpRealpath(sftp, '.');
-      if (raw === '~') return normalizeRemotePath(home);
-      if (raw.startsWith('~/')) return joinRemotePath(home, raw.slice(2));
+      if (home) {
+        if (raw === '~') return normalizeRemotePath(home);
+        if (raw.startsWith('~/')) return joinRemotePath(home, raw.slice(2));
+      }
       // ~user/... 无扩展时无法可靠解析
       throw new McpError(
         ErrorCode.InvalidParams,
@@ -2213,36 +2278,46 @@ export class PersistentSession {
     localPath: string,
     remotePath: string,
     isDir: boolean,
-  ): Promise<string | null> {
-    if (!(await hasBinary('rsync'))) return null;
+  ): Promise<RsyncAttemptResult> {
+    if (!(await hasBinary('rsync'))) {
+      return { ok: false, skipped: true, reason: 'rsync not installed on local machine' };
+    }
     const sshCmd = await this.buildRsyncSshCommand();
-    if (!sshCmd) return null;
+    if (!sshCmd) {
+      return {
+        ok: false,
+        skipped: true,
+        reason: 'rsync requires key/ssh-agent authentication (password auth cannot be used non-interactively)',
+      };
+    }
 
-    // 目录：源路径加 trailing slash 表示内容同步到目标目录
-    const src = isDir ? (localPath.endsWith('/') ? localPath : localPath + '/') : localPath;
     const dest = this.rsyncTarget(remotePath);
-    const args = [
-      '-az',
-      '--timeout=60',
-      '-e', sshCmd,
-      src,
+    const args = buildRsyncUploadArgs({
+      sshCmd,
+      localPath,
+      remotePath,
       dest,
-    ];
+      isDir,
+    });
     try {
       const result = await runProcess('rsync', args, 10 * 60 * 1000);
       if (result.code !== 0) {
+        const detail = summarizeProcessError(result.stderr, result.stdout);
         log('warn', 'rsync upload failed, will try SFTP', {
           code: result.code,
-          stderr: result.stderr.slice(0, 300),
+          stderr: detail.slice(0, 300),
         });
-        return null;
+        return {
+          ok: false,
+          skipped: false,
+          reason: `rsync exited with code ${result.code}${detail ? `: ${detail}` : ''}`,
+        };
       }
-      return 'rsync';
+      return { ok: true };
     } catch (err: any) {
-      log('warn', 'rsync upload error, will try SFTP', {
-        reason: err?.message ?? String(err),
-      });
-      return null;
+      const reason = err?.message ?? String(err);
+      log('warn', 'rsync upload error, will try SFTP', { reason });
+      return { ok: false, skipped: false, reason: `rsync failed: ${reason}` };
     }
   }
 
@@ -2250,10 +2325,18 @@ export class PersistentSession {
     remotePath: string,
     localPath: string,
     isDir: boolean,
-  ): Promise<string | null> {
-    if (!(await hasBinary('rsync'))) return null;
+  ): Promise<RsyncAttemptResult> {
+    if (!(await hasBinary('rsync'))) {
+      return { ok: false, skipped: true, reason: 'rsync not installed on local machine' };
+    }
     const sshCmd = await this.buildRsyncSshCommand();
-    if (!sshCmd) return null;
+    if (!sshCmd) {
+      return {
+        ok: false,
+        skipped: true,
+        reason: 'rsync requires key/ssh-agent authentication (password auth cannot be used non-interactively)',
+      };
+    }
 
     const src = this.rsyncTarget(
       isDir ? (remotePath.endsWith('/') ? remotePath : remotePath + '/') : remotePath,
@@ -2268,18 +2351,22 @@ export class PersistentSession {
     try {
       const result = await runProcess('rsync', args, 10 * 60 * 1000);
       if (result.code !== 0) {
+        const detail = summarizeProcessError(result.stderr, result.stdout);
         log('warn', 'rsync download failed, will try SFTP', {
           code: result.code,
-          stderr: result.stderr.slice(0, 300),
+          stderr: detail.slice(0, 300),
         });
-        return null;
+        return {
+          ok: false,
+          skipped: false,
+          reason: `rsync exited with code ${result.code}${detail ? `: ${detail}` : ''}`,
+        };
       }
-      return 'rsync';
+      return { ok: true };
     } catch (err: any) {
-      log('warn', 'rsync download error, will try SFTP', {
-        reason: err?.message ?? String(err),
-      });
-      return null;
+      const reason = err?.message ?? String(err);
+      log('warn', 'rsync download error, will try SFTP', { reason });
+      return { ok: false, skipped: false, reason: `rsync failed: ${reason}` };
     }
   }
 
@@ -2391,7 +2478,7 @@ export class PersistentSession {
       if (st.size > maxBytes) {
         throw new McpError(
           ErrorCode.InvalidParams,
-          `Remote file too large (${formatBytes(st.size)}). Max is ${formatBytes(maxBytes)}.`,
+          `Remote file too large. ${buildTransferTooLargeMessage(st.size, maxBytes)}`,
         );
       }
       return { bytes: st.size, files: 1, isDirectory: false };
@@ -2414,7 +2501,7 @@ export class PersistentSession {
           if (bytes > maxBytes) {
             throw new McpError(
               ErrorCode.InvalidParams,
-              `Remote tree too large (>${formatBytes(bytes)} while scanning ${full}). Max is ${formatBytes(maxBytes)}.`,
+              `Remote tree too large while scanning ${full}. ${buildTransferTooLargeMessage(bytes, maxBytes)}`,
             );
           }
         }
@@ -2457,30 +2544,40 @@ export class PersistentSession {
       if (measured.bytes > this.maxTransferBytes) {
         throw new McpError(
           ErrorCode.InvalidParams,
-          `Transfer too large (${formatBytes(measured.bytes)}). Max is ${formatBytes(this.maxTransferBytes)}.`,
+          buildTransferTooLargeMessage(measured.bytes, this.maxTransferBytes),
         );
       }
 
       const remote = await this.resolveRemotePath(remotePath);
 
-      // 先试 rsync
+      // 先试 rsync；参数里带 --rsync-path 自动创建远端父目录，不依赖 SFTP
       // 目录：rsync src/ dest/ → 把本地目录内容同步到远端目录
-      const method = await this.tryRsyncUpload(local, remote, measured.isDirectory);
-      if (method === 'rsync') {
+      const rsync = await this.tryRsyncUpload(local, remote, measured.isDirectory);
+      if (rsync.ok) {
         return (
           `uploaded method=rsync local=${local} remote=${remote} ` +
           `files=${measured.files} bytes=${measured.bytes} (${formatBytes(measured.bytes)})`
         );
       }
 
-      // SFTP 回退
-      const sftp = await this.ensureSftp();
-      await this.ensureRemoteDir(sftp, measured.isDirectory ? remote : pathPosix.dirname(remote));
-      const result = await this.sftpUploadTree(sftp, local, remote);
-      return (
-        `uploaded method=sftp local=${local} remote=${remote} ` +
-        `files=${result.files} bytes=${result.bytes} (${formatBytes(result.bytes)})`
-      );
+      // SFTP 回退；失败时合并 rsync 的真实错误，避免只报SFTP subsystem错误掩盖原因
+      try {
+        const sftp = await this.ensureSftp();
+        await this.ensureRemoteDir(sftp, measured.isDirectory ? remote : pathPosix.dirname(remote));
+        const result = await this.sftpUploadTree(sftp, local, remote);
+        return (
+          `uploaded method=sftp local=${local} remote=${remote} ` +
+          `files=${result.files} bytes=${result.bytes} (${formatBytes(result.bytes)})`
+        );
+      } catch (err: any) {
+        const sftpReason = err instanceof Error ? err.message : String(err);
+        const rsyncLabel = rsync.skipped ? 'rsync skipped' : 'rsync failed';
+        throw new McpError(
+          ErrorCode.InternalError,
+          `upload failed: ${rsyncLabel}: ${rsync.reason}; SFTP fallback failed: ${sftpReason}. ` +
+            'Next: fix the rsync error (verify remote path and permissions), or enable "Subsystem sftp" in remote sshd_config.',
+        );
+      }
     });
   }
 
@@ -2534,16 +2631,17 @@ export class PersistentSession {
       }
       // 若最终目标尚不存在，失败时可整路径删除
       const targetExisted = await pathExists(localFinal);
+      let rsyncFailure: RsyncAttemptResult | null = null;
 
       try {
-        const method = await this.tryRsyncDownload(remote, localFinal, isDir);
-        if (method === 'rsync') {
+        const rsync = await this.tryRsyncDownload(remote, localFinal, isDir);
+        if (rsync.ok) {
           const measured = await measureLocalTree(localFinal);
           if (measured.bytes > this.maxTransferBytes) {
             if (!targetExisted) await this.safeRemoveLocal(localFinal);
             throw new McpError(
               ErrorCode.InvalidParams,
-              `Downloaded size ${formatBytes(measured.bytes)} exceeds max ${formatBytes(this.maxTransferBytes)}.`,
+              `Downloaded size exceeds limit. ${buildTransferTooLargeMessage(measured.bytes, this.maxTransferBytes)}`,
             );
           }
           return (
@@ -2551,6 +2649,7 @@ export class PersistentSession {
             `files=${measured.files} bytes=${measured.bytes} (${formatBytes(measured.bytes)})`
           );
         }
+        rsyncFailure = rsync;
 
         const sftp = await this.ensureSftp();
         const result = await this.sftpDownloadTree(sftp, remote, localFinal);
@@ -2558,7 +2657,7 @@ export class PersistentSession {
           if (!targetExisted) await this.safeRemoveLocal(localFinal);
           throw new McpError(
             ErrorCode.InvalidParams,
-            `Downloaded size ${formatBytes(result.bytes)} exceeds max ${formatBytes(this.maxTransferBytes)}.`,
+            `Downloaded size exceeds limit. ${buildTransferTooLargeMessage(result.bytes, this.maxTransferBytes)}`,
           );
         }
         return (
@@ -2570,7 +2669,15 @@ export class PersistentSession {
         if (!targetExisted) {
           await this.safeRemoveLocal(localFinal);
         }
-        throw err;
+        if (err instanceof McpError || !rsyncFailure) {
+          throw err;
+        }
+        const sftpReason = err instanceof Error ? err.message : String(err);
+        const rsyncLabel = rsyncFailure.skipped ? 'rsync skipped' : 'rsync failed';
+        throw new McpError(
+          ErrorCode.InternalError,
+          `download failed: ${rsyncLabel}: ${rsyncFailure.reason}; SFTP fallback failed: ${sftpReason}.`,
+        );
       }
     });
   }

@@ -54,6 +54,31 @@ describe('buildShellNonInteractiveInit', () => {
   });
 });
 
+describe('buildTrackedCommand', () => {
+  it('把命令、退出码和 marker 包进单个复合语句', async () => {
+    const { buildTrackedCommand } = await import('../src/index.js');
+    const out = buildTrackedCommand('set -e\necho hi', '__MCP_DONE__x__', '__mcp_rc_abc');
+    expect(out).toBe(
+      "{ set -e\necho hi\n}; __mcp_rc_abc=$?; printf '__MCP_DONE__x__%d\\n' \"$__mcp_rc_abc\"\n",
+    );
+    // 命令本身以换行结尾时不再额外插入空行
+    expect(buildTrackedCommand('echo hi\n', 'M', 'R')).toBe(
+      "{ echo hi\n}; R=$?; printf 'M%d\\n' \"$R\"\n",
+    );
+  });
+
+  it('生成的语句能保留退出码和输出', async () => {
+    const { buildTrackedCommand } = await import('../src/index.js');
+    const { spawnSync } = await import('child_process');
+    const marker = '__MCP_DONE__test__';
+    const tracked = buildTrackedCommand('echo out-line\n(exit 7)', marker, '__mcp_rc_test');
+    const res = spawnSync('bash', ['-c', tracked], { encoding: 'utf8' });
+    expect(res.status).toBe(0);
+    expect(res.stdout).toContain('out-line');
+    expect(res.stdout).toContain(`${marker}7`);
+  });
+});
+
 describe('detectInteractivePrompt', () => {
   it('detects password and yes/no tails', () => {
     expect(detectInteractivePrompt('Password: ')).toMatch(/password/i);

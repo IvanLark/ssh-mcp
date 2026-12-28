@@ -617,9 +617,10 @@ ls: cannot access 'missing': No such file or directory
 ```
 
 - 本机 → 远程；优先使用 **rsync**（使用 `hosts.json` 中的主机密钥配置），否则回退到 **SFTP**
+- rsync 上传会通过 `--rsync-path` 自动创建缺失的远端父目录；若 SFTP 也不可用，错误会同时保留 rsync 的真实失败原因和 SFTP 报错
 - 上传目录时 `recursive` 默认为 `true`
 - 本机路径必须位于 home、进程 cwd、`/tmp` 或 `SSH_MCP_LOCAL_ALLOW_PREFIXES` 指定的前缀下；符号链接和系统路径（`/etc`、`/bin` 等）会被拒绝
-- 单次传输默认上限 `SSH_MCP_MAX_TRANSFER_BYTES`（100MB）
+- 单次传输默认上限 `SSH_MCP_MAX_TRANSFER_BYTES`（100MB）；超限错误会提示调大该环境变量（重启 MCP 生效）或分片传输
 - 符号链接不会被跟随
 
 ### download
@@ -714,7 +715,7 @@ exec background=true → job status/logs/wait → job clean
 - **单条命令超时**（默认 **2 分钟**，最大 **10 分钟**）：超时会中断命令、把部分输出保存到 `~/.ssh-mcp/outputs/`，并在错误中返回路径和尾部输出；随后尝试 soft-recover，如果传输断开，同一个 `session_id` 会自动重连。超过 10 分钟的任务请用 `background: true`。
 - **命令无输出停滞**：默认关闭；可选设置 `SSH_MCP_COMMAND_IDLE_STALL_MS` 在无新输出时提前中止。
 - 空闲计时器到期且没有待处理命令时，会销毁会话并从 `activeSessions` 移除。
-- 命令完成使用 UUID 标记：`printf '__MCP_DONE__{uuid}%d\n' $?`；标记前的输出作为命令输出，标记后的数字作为退出码。
+- 命令、退出码捕获和完成标记会包进同一个 shell 复合语句 `{ <命令>\n}; rc=$?; printf '__MCP_DONE__{uuid}%d\n' "$rc"` 一次性发送，避免多行脚本/标记留在 PTY 输入队列中被 `tcflush` 或读取 stdin 的命令吞掉；标记前的输出作为命令输出，标记后的数字作为退出码。
 
 ### 稳定性默认值（保活与重连）
 

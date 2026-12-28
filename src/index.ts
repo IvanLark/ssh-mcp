@@ -67,6 +67,7 @@ export {
   detectInteractiveCommand,
   detectInteractivePrompt,
   buildShellNonInteractiveInit,
+  buildTrackedCommand,
 } from './command.js';
 
 export {
@@ -82,6 +83,8 @@ export {
   disposeAllSessions,
   softRecoverOutcome,
   shouldPingBeforeExec,
+  buildRsyncUploadArgs,
+  buildTransferTooLargeMessage,
 } from './session.js';
 
 export { execSshCommand };

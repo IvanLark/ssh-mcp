@@ -119,6 +119,26 @@ export function detectInteractiveCommand(command: string): string | null {
 }
 
 /**
+ * 把业务命令、退出码捕获和完成标记包进同一个 shell 复合语句。
+ *
+ * 关键点：交互式 shell（zsh ZLE / bash readline）逐条读取顶层命令，
+ * 如果把 marker 作为下一行提前写进 PTY，命令运行期间它会留在终端输入队列里；
+ * 一旦命令读取 stdin 或 tcflush（sudo/apt/dpkg 等），后续脚本行和 marker 会被吞掉，
+ * 导致 shell 回到提示符但 MCP 一直等到超时。
+ * 放进同一个 { ... } 后，shell 会在执行前把整段输入解析完，队列里不再有残留。
+ *
+ * rcVar 必须是唯一的合法 shell 变量名，避免覆盖用户变量。
+ */
+export function buildTrackedCommand(
+  command: string,
+  marker: string,
+  rcVar: string,
+): string {
+  const body = command.endsWith('\n') ? command.slice(0, -1) : command;
+  return `{ ${body}\n}; ${rcVar}=$?; printf '${marker}%d\\n' "$${rcVar}"\n`;
+}
+
+/**
  * 远端 shell 初始化：降低交互编辑器/分页器干扰（对齐 Claude 的 GIT_EDITOR=true 思路）。
  * 在 ready marker 之前写入，不依赖业务命令。
  */

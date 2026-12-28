@@ -7,7 +7,7 @@
 import { afterAll, afterEach, beforeAll, describe, expect, it } from 'vitest';
 import { Server } from 'ssh2';
 import { generateKeyPairSync } from 'crypto';
-import { spawn, type ChildProcessWithoutNullStreams } from 'child_process';
+import { spawn, spawnSync, type ChildProcessWithoutNullStreams } from 'child_process';
 import { mkdtemp, rm, stat } from 'fs/promises';
 import { existsSync, readFileSync } from 'fs';
 import { tmpdir } from 'os';
@@ -32,7 +32,51 @@ type FakeServer = {
   close: () => Promise<void>;
 };
 
-async function startFakeSshServer(remoteHome: string): Promise<FakeServer> {
+const hasPython3 = spawnSync('python3', ['--version'], { stdio: 'ignore' }).status === 0;
+
+/** 用 Python pty 桥接把管道 stdin/stdout 接到真实交互式 bash，复现终端输入队列行为 */
+const PTY_BRIDGE_SCRIPT = `
+import os, pty, sys, select, signal
+home = sys.argv[1]
+pid, fd = pty.fork()
+if pid == 0:
+    os.environ['HOME'] = home
+    os.environ['TERM'] = 'xterm-256color'
+    os.environ['PS1'] = ''
+    os.environ['PS2'] = ''
+    os.execv('/bin/bash', ['bash', '--norc', '--noprofile', '-i'])
+while True:
+    r, _, _ = select.select([0, fd], [], [])
+    if 0 in r:
+        try:
+            data = os.read(0, 65536)
+        except OSError:
+            data = b''
+        if not data:
+            break
+        os.write(fd, data)
+    if fd in r:
+        try:
+            data = os.read(fd, 65536)
+        except OSError:
+            data = b''
+        if not data:
+            break
+        os.write(1, data)
+try:
+    os.kill(pid, signal.SIGKILL)
+except OSError:
+    pass
+try:
+    os.waitpid(pid, 0)
+except OSError:
+    pass
+`;
+
+async function startFakeSshServer(
+  remoteHome: string,
+  options?: { pty?: boolean },
+): Promise<FakeServer> {
   const { privateKey } = generateKeyPairSync('rsa', {
     modulusLength: 2048,
     privateKeyEncoding: { type: 'pkcs1', format: 'pem' },
@@ -54,15 +98,20 @@ async function startFakeSshServer(remoteHome: string): Promise<FakeServer> {
         session.on('pty', (acceptPty) => acceptPty?.());
         session.on('shell', (acceptShell) => {
           const stream = acceptShell();
-          const proc = spawn('bash', ['--norc', '--noprofile'], {
-            env: {
-              ...process.env,
-              HOME: remoteHome,
-              PS1: '',
-              TERM: 'dumb',
-            },
-            stdio: ['pipe', 'pipe', 'pipe'],
-          });
+          const proc = options?.pty
+            ? spawn('python3', ['-u', '-c', PTY_BRIDGE_SCRIPT, remoteHome], {
+                env: { ...process.env, HOME: remoteHome, TERM: 'xterm-256color' },
+                stdio: ['pipe', 'pipe', 'pipe'],
+              })
+            : spawn('bash', ['--norc', '--noprofile'], {
+                env: {
+                  ...process.env,
+                  HOME: remoteHome,
+                  PS1: '',
+                  TERM: 'dumb',
+                },
+                stdio: ['pipe', 'pipe', 'pipe'],
+              });
           sessions.push(proc);
           stream.on('data', (d: Buffer) => proc.stdin.write(d));
           proc.stdout.on('data', (d) => stream.write(d));
@@ -167,6 +216,46 @@ describe('local fake ssh session', () => {
       session.dispose('test cleanup');
     }
   }, 30_000);
+
+  it.skipIf(!hasPython3)(
+    'completes multi-line script and marker when command flushes tty input queue (pty)',
+    async () => {
+      const ptyHome = await mkdtemp(join(tmpdir(), 'ssh-mcp-fake-pty-home-'));
+      const ptyFake = await startFakeSshServer(ptyHome, { pty: true });
+      const session = new PersistentSession(`local-pty-${createdAt}`, 'fake-host', {
+        host: '127.0.0.1',
+        port: ptyFake.port,
+        username: 'test',
+        password: 'secret',
+      });
+      try {
+        // 模拟 apt/dpkg/sudo 等命令清空终端输入队列；旧实现会吞掉后续行和 marker
+        const command = [
+          'set -e',
+          'echo BE""FORE',
+          `python3 -c "import termios; termios.tcflush(0, termios.TCIFLUSH); print('FLU''SHED')" 2>&1 | tail -15`,
+          'echo AFT""ER',
+          'echo LA""ST',
+        ].join('\n');
+        const res = await session.execute(command, { timeoutMs: 8_000 });
+        expect(res.exitCode).toBe(0);
+        expect(res.output).toContain('BEFORE');
+        expect(res.output).toContain('FLUSHED');
+        expect(res.output).toContain('AFTER');
+        expect(res.output).toContain('LAST');
+
+        // 完成后同一 session 仍可继续执行
+        const next = await session.execute('echo mcp-ok', { timeoutMs: 5_000 });
+        expect(next.exitCode).toBe(0);
+        expect(next.output).toContain('mcp-ok');
+      } finally {
+        session.dispose('test cleanup');
+        await ptyFake.close();
+        await rm(ptyHome, { recursive: true, force: true });
+      }
+    },
+    20_000,
+  );
 
   it('runs background job detached, survives session dispose, reports logs and exit code', async () => {
     const first = makeSession(`local-job-a-${createdAt}`);
